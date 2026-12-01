@@ -42,6 +42,18 @@ Compose review found that enumerable-only copies dropped checked policy fields, 
 
 **Always**: Copy checked own data descriptors, including non-enumerable fields. Reject accessors before reading discriminants. Give method callbacks isolated declaration copies and each receipt its own acceptance requirements. Bound recursive data validation and reject cycles with `AuthorizationFault`.
 
+## Check cancellation between composed callbacks
+
+A final authorizer cancellation check prevents allow but does not stop later fallback or required-source callbacks. Check the live signal before each child resolution. Stop with noncomplete evidence rather than a partial complete receipt set, so final validation cannot mistake cancelled work for malformed contribution coverage. Validate a child result that already fulfilled before moving to the next checkpoint.
+
+## Preserve set semantics across fallback alternatives
+
+Fallback alternatives can declare identical recognition sets in different orders. Source-local declaration order remains checked by `accept`, but the selected receipt must satisfy the outer plan by set coverage. Comparing its order to the first alternative rejects a valid later answer. Keep the receipt metadata unchanged and test this through the authorizer, not only `plan.resolve`.
+
+## Validate structural evidence before fallback can discard it
+
+An expired structural-plan receipt can contain malformed facts. If fallback checks age before validating those facts, a later valid answer hides a contract fault. Validate every selected snapshot before treating assurance failure as a recoverable alternative. Share snapshot budgets across the complete selected receipt set, so splitting facts among contributors cannot bypass a plan limit.
+
 ## Bound snapshot copies by width and text as well as depth
 
 Depth and cycle checks do not bound broad arrays, wide scopes or repeated references. Compose now checks root array lengths before key enumeration and shares entry/text budgets across facts and known actions. Oversized evidence is a contract fault, never a partial snapshot. Removing the receipt-tree clone is safe only when its container and each field still receive descriptor-based validation. Keep the source and structural-plan snapshot copies because public plan wrappers can mutate their results.

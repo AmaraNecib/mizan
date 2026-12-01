@@ -22,6 +22,7 @@ export type CancellationSignal = { readonly aborted: boolean; readonly reason?: 
 export type SourceQuery<Context> = Binding & {
   readonly context: Context;
   readonly startedAt: number;
+  readonly currentTime?: () => number;
   readonly signal?: CancellationSignal;
 };
 export type Acceptance = {
@@ -111,7 +112,10 @@ function recordCopy(value: unknown, allowed: readonly string[], label: string): 
   }
   return result;
 }
-type SnapshotBudget = { entries: number; text: number };
+type SnapshotBudget = { entries: number; text: number; facts: number; knownActions: number };
+function snapshotBudget(): SnapshotBudget {
+  return { entries: 100_000, text: 1_000_000, facts: 10_000, knownActions: 10_000 };
+}
 function spendSnapshotBudget(budget: SnapshotBudget | undefined, kind: keyof SnapshotBudget, amount: number): void {
   if (!budget) return;
   if (amount > budget[kind]) fault(`Source snapshot exceeds the maximum ${kind} budget`);
@@ -251,7 +255,7 @@ function dataStatus(value: unknown, label: string): unknown {
   if (!descriptor || !("value" in descriptor)) fault(`${label} status must be an own data property`);
   return descriptor.value;
 }
-function validatePlanResolution(value: unknown, plan: EvidencePlan<unknown>, query: SourceQuery<unknown>): PlanResolution {
+function validatePlanResolution(value: unknown, plan: EvidencePlan<unknown>, query: SourceQuery<unknown>, budget = snapshotBudget()): PlanResolution {
   const status = dataStatus(value, "Evidence plan");
   if (!isRecord(value)) fault("Evidence plan returned a malformed result");
   if (status === "miss") {
@@ -271,25 +275,55 @@ function validatePlanResolution(value: unknown, plan: EvidencePlan<unknown>, que
   if (status !== "complete") fault("Evidence plan returned an unknown status");
   const result = recordCopy(value, ["status", "selected"], "Complete plan result");
   const selected: unknown = result.selected;
-  if (!Array.isArray(selected) || Object.getPrototypeOf(selected) !== Array.prototype || selected.length !== 1) {
-    fault("One-source plan must return exactly one selected receipt in a plain array");
+  if (!Array.isArray(selected) || Object.getPrototypeOf(selected) !== Array.prototype
+    || selected.length !== plan.contributions.length || selected.length === 0) {
+    fault("Complete plan result must select exactly one receipt for every declared contribution");
   }
   for (const key of Reflect.ownKeys(selected)) {
-    if (key !== "0" && key !== "length") fault("Selected evidence receipts contain unsupported array properties");
+    if (key !== "length" && (typeof key !== "string" || !/^(0|[1-9][0-9]*)$/u.test(key) || Number(key) >= selected.length)) {
+      fault("Selected evidence receipts contain unsupported array properties");
+    }
   }
-  const descriptor = Object.getOwnPropertyDescriptor(selected, "0");
-  if (!descriptor || !("value" in descriptor)) fault("Selected evidence receipts cannot contain holes or accessors");
-  const receipt = recordCopy(descriptor.value, ["evidence", "requirements"], "Evidence receipt");
-  const checked = validateCompleteOutcome(receipt.evidence, {
-    contribution: plan.contributions[0]!,
-    recognitionDomains: plan.recognitionDomains,
-  }, query);
-  if (!sameBinding(query, checked.binding)) fault("Evidence plan returned evidence for a different binding");
-  const requirements = copyAcceptance(receipt.requirements);
-  if (!plan.contributions.includes(checked.contribution)) fault("Evidence plan returned an undeclared contribution");
-  return { status: "complete", selected: [{ evidence: checked, requirements }] };
+  const selectedContributions = new Set<string>();
+  const selectedDomains = new Set<string>();
+  const receipts: Receipt[] = [];
+  for (let index = 0; index < selected.length; index += 1) {
+    const descriptor = Object.getOwnPropertyDescriptor(selected, String(index));
+    if (!descriptor || !("value" in descriptor)) fault("Selected evidence receipts cannot contain holes or accessors");
+    const receipt = recordCopy(descriptor.value, ["evidence", "requirements"], "Evidence receipt");
+    const evidenceRecord = recordCopy(receipt.evidence, ["status", "binding", "contribution", "recognitionDomains", "snapshot", "assurance"], "Source outcome");
+    if (typeof evidenceRecord.contribution !== "string" || !plan.contributions.includes(evidenceRecord.contribution)
+      || selectedContributions.has(evidenceRecord.contribution)) {
+      fault("Evidence plan returned missing, duplicate, or undeclared contribution coverage");
+    }
+    selectedContributions.add(evidenceRecord.contribution);
+    const declaredReceiptDomains = copyDomains(
+      evidenceRecord.recognitionDomains,
+      "Receipt recognitionDomains",
+      plan.contributions.length === 1 ? plan.recognitionDomains.length : undefined,
+    );
+    const checked = validateCompleteOutcome(receipt.evidence, {
+      contribution: evidenceRecord.contribution,
+      recognitionDomains: declaredReceiptDomains,
+    }, query, budget);
+    if (!sameBinding(query, checked.binding)) fault("Evidence plan returned evidence for a different binding");
+    evaluate({ action: query.action, snapshot: checked.snapshot, at: query.startedAt, scope: query.scope });
+    for (const domain of checked.recognitionDomains) selectedDomains.add(domain);
+    const requirements = copyAcceptance(receipt.requirements);
+    receipts.push({ evidence: checked, requirements });
+  }
+  if (selectedContributions.size !== plan.contributions.length
+    || selectedDomains.size !== new Set(plan.recognitionDomains).size
+    || plan.recognitionDomains.some((domain) => !selectedDomains.has(domain))) {
+    fault("Evidence plan receipt set does not exactly cover its declared contributions and recognition domains");
+  }
+  const actualOrder = receipts.map(({ evidence }) => evidence.contribution);
+  if (actualOrder.some((contribution, index) => contribution !== plan.contributions[index])) {
+    receipts.sort((left, right) => plan.contributions.indexOf(left.evidence.contribution) - plan.contributions.indexOf(right.evidence.contribution));
+  }
+  return { status: "complete", selected: receipts };
 }
-function validateCompleteOutcome(value: unknown, source: Pick<Source<unknown>, "contribution" | "recognitionDomains">, expected: Binding): Extract<SourceOutcome, { status: "complete" }> {
+function validateCompleteOutcome(value: unknown, source: Pick<Source<unknown>, "contribution" | "recognitionDomains">, expected: Binding, budget = snapshotBudget()): Extract<SourceOutcome, { status: "complete" }> {
   const record = recordCopy(value, ["status", "binding", "contribution", "recognitionDomains", "snapshot", "assurance"], "Source outcome");
   if (record.status !== "complete") fault("Source outcome is not complete");
   const bindingRecord = recordCopy(record.binding, ["subjectId", "partitionKey", "action", "scope"], "Source binding");
@@ -304,11 +338,12 @@ function validateCompleteOutcome(value: unknown, source: Pick<Source<unknown>, "
     fault("Source recognitionDomains do not match their declaration");
   }
   const snapshot = recordCopy(record.snapshot, ["facts", "knownActions"], "Source snapshot");
-  for (const value of [snapshot.facts, snapshot.knownActions]) {
+  for (const key of ["facts", "knownActions"] as const) {
+    const value = snapshot[key];
     if (!Array.isArray(value)) fault("Source snapshot needs facts and knownActions arrays");
-    if (value.length > 10_000) fault("Source snapshot exceeds the maximum array length");
+    if (value.length > budget[key]) fault("Source snapshot exceeds the maximum array length");
+    budget[key] -= value.length;
   }
-  const budget: SnapshotBudget = { entries: 100_000, text: 1_000_000 };
   const facts = cloneData(snapshot.facts, "Source facts", 0, new WeakSet(), budget);
   const knownActions = cloneData(snapshot.knownActions, "Source knownActions", 0, new WeakSet(), budget);
   const assurance = recordCopy(record.assurance, ["consistency", "dataAsOf", "revision"], "Source assurance");
@@ -380,7 +415,137 @@ export function accept<Context>(source: Source<Context>, requirements: Acceptanc
       if (status !== "complete") fault("Source returned an unknown outcome status");
       const evidence = validateCompleteOutcome(outcome, { contribution, recognitionDomains: domains }, query);
       if (!sameBinding(query, evidence.binding)) fault("Source returned evidence for a different binding");
-      return { status: "complete", selected: [{ evidence, requirements: copyAcceptance(acceptance) }] };
+      const receiptRequirements = copyAcceptance(acceptance);
+      evaluate({ action: query.action, snapshot: evidence.snapshot, at: query.startedAt, scope: query.scope });
+      return { status: "complete", selected: [{ evidence, requirements: receiptRequirements }] };
+    },
+  };
+}
+
+type UnavailablePolicy = "stop" | "continue";
+
+function capturePlan<Context>(value: EvidencePlan<Context>): EvidencePlan<Context> {
+  const record = recordCopy(value, ["contributions", "recognitionDomains", "resolve"], "Evidence plan");
+  if (typeof record.resolve !== "function") fault("Evidence plan needs a resolve function");
+  const contributions = stringArray(record.contributions, "Evidence plan contributions", true, true);
+  const recognitionDomains = copyDomains(record.recognitionDomains, "Evidence plan recognitionDomains");
+  if (contributions.length === 0) fault("Evidence plan contributions cannot be empty");
+  const resolve = record.resolve as EvidencePlan<Context>["resolve"];
+  const receiver = Object.freeze({
+    contributions: Object.freeze([...contributions]),
+    recognitionDomains: Object.freeze([...recognitionDomains]),
+    resolve,
+  });
+  return {
+    contributions: [...contributions],
+    recognitionDomains: [...recognitionDomains],
+    resolve: (query) => resolve.call(receiver, query),
+  };
+}
+function sameNames(left: readonly string[], right: readonly string[]): boolean {
+  return left.length === right.length && left.every((name) => right.includes(name));
+}
+
+export function fallback<Context>(plans: readonly EvidencePlan<Context>[], options: { readonly onUnavailable?: UnavailablePolicy } = {}): EvidencePlan<Context> {
+  const capturedOptions = recordCopy(options, ["onUnavailable"], "Fallback options");
+  const onUnavailable = capturedOptions.onUnavailable ?? "stop";
+  if (onUnavailable !== "stop" && onUnavailable !== "continue") fault("Fallback onUnavailable must be stop or continue");
+  if (!Array.isArray(plans) || Object.getPrototypeOf(plans) !== Array.prototype || plans.length === 0) {
+    fault("Fallback requires a nonempty plain array of plans");
+  }
+  for (const key of Reflect.ownKeys(plans)) {
+    if (key !== "length" && (typeof key !== "string" || !/^(0|[1-9][0-9]*)$/u.test(key) || Number(key) >= plans.length)) {
+      fault("Fallback plans contain unsupported array properties");
+    }
+  }
+  const captured: EvidencePlan<Context>[] = [];
+  for (let index = 0; index < plans.length; index += 1) {
+    const descriptor = Object.getOwnPropertyDescriptor(plans, String(index));
+    if (!descriptor || !("value" in descriptor)) fault("Fallback plans cannot contain holes or accessors");
+    captured.push(capturePlan(descriptor.value));
+  }
+  const first = captured[0]!;
+  for (const plan of captured.slice(1)) {
+    if (!sameNames(first.contributions, plan.contributions) || !sameNames(first.recognitionDomains, plan.recognitionDomains)) {
+      fault("Fallback alternatives must declare identical contribution and recognition coverage");
+    }
+  }
+  const contributions = [...first.contributions];
+  const recognitionDomains = [...first.recognitionDomains];
+  return {
+    contributions,
+    recognitionDomains,
+    resolve: async (query) => {
+      let sawUnacceptable = false;
+      let unavailableCode: string | undefined;
+      for (const plan of captured) {
+        if (query.signal?.aborted) return { status: "miss" };
+        const result = validatePlanResolution(await plan.resolve(query), plan as EvidencePlan<unknown>, query as SourceQuery<unknown>);
+        if (result.status === "complete") {
+          const at = query.currentTime?.() ?? query.startedAt;
+          if (query.signal?.aborted) return { status: "miss" };
+          if (result.selected.every((receipt) => accepted(receipt.evidence, receipt.requirements, at))) return result;
+          sawUnacceptable = true;
+          continue;
+        }
+        if (result.status === "unavailable") {
+          unavailableCode ??= result.code;
+          if (onUnavailable === "stop") return result;
+        } else if (result.status === "unacceptable") sawUnacceptable = true;
+      }
+      if (unavailableCode !== undefined) return { status: "unavailable", code: unavailableCode };
+      if (sawUnacceptable) return { status: "unacceptable", code: "assurance-unmet" };
+      return { status: "miss" };
+    },
+  };
+}
+
+export function all<Context>(plans: Readonly<Record<string, EvidencePlan<Context>>>): EvidencePlan<Context> {
+  if (!isRecord(plans)) fault("All contributors must be a plain object");
+  const entries = Object.entries(recordCopy(plans, Object.keys(plans), "All contributors"));
+  if (entries.length === 0) fault("All requires at least one contributor");
+  const captured = entries.map(([name, plan]) => {
+    if (name.length === 0) fault("Contributor names cannot be empty");
+    return [name, capturePlan(plan as EvidencePlan<Context>)] as const;
+  });
+  const contributions: string[] = [];
+  const recognitionDomains: string[] = [];
+  const seen = new Set<string>();
+  for (const [, plan] of captured) {
+    for (const contribution of plan.contributions) {
+      if (seen.has(contribution)) fault("All contributors must have disjoint contribution sets");
+      seen.add(contribution);
+      contributions.push(contribution);
+    }
+    for (const domain of plan.recognitionDomains) if (!recognitionDomains.includes(domain)) recognitionDomains.push(domain);
+  }
+  stringArray(contributions, "All contributions", true, true);
+  copyDomains(recognitionDomains, "All recognitionDomains");
+  return {
+    contributions,
+    recognitionDomains,
+    resolve: async (query) => {
+      const selected: Receipt[] = [];
+      const budget = snapshotBudget();
+      let sawMiss = false;
+      let sawUnacceptable = false;
+      let unavailableCode: string | undefined;
+      for (const [, plan] of captured) {
+        if (query.signal?.aborted) return { status: "miss" };
+        const result = validatePlanResolution(await plan.resolve(query), plan as EvidencePlan<unknown>, query as SourceQuery<unknown>, budget);
+        if (result.status === "complete") selected.push(...result.selected);
+        else if (result.status === "unavailable") unavailableCode ??= result.code;
+        else if (result.status === "unacceptable") sawUnacceptable = true;
+        else sawMiss = true;
+      }
+      if (selected.length > 0) {
+        const at = query.currentTime?.() ?? query.startedAt;
+        if (selected.some((receipt) => !accepted(receipt.evidence, receipt.requirements, at))) sawUnacceptable = true;
+      }
+      if (unavailableCode !== undefined) return { status: "unavailable", code: unavailableCode };
+      if (sawUnacceptable) return { status: "unacceptable", code: "assurance-unmet" };
+      if (sawMiss || query.signal?.aborted) return { status: "miss" };
+      return { status: "complete", selected };
     },
   };
 }
@@ -433,8 +598,8 @@ export function createAuthorizer<
     if (typeof sourcePlan.resolve !== "function") fault("Action source must be an evidence plan");
     const resolvePlan = sourcePlan.resolve as EvidencePlan<Context>["resolve"];
     const requirements = copyDomains(definition.recognitionRequirements, "recognitionRequirements");
-    const contributions = stringArray(sourcePlan.contributions, "Evidence plan contributions");
-    if (contributions.length !== 1) fault("Issue 60 supports exactly one evidence contribution");
+    const contributions = stringArray(sourcePlan.contributions, "Evidence plan contributions", true, true);
+    if (contributions.length === 0) fault("Evidence plans require at least one contribution");
     const planDomains = copyDomains(sourcePlan.recognitionDomains, "Evidence plan recognitionDomains");
     const planReceiver = Object.freeze({
       contributions: Object.freeze([...contributions]),
@@ -511,6 +676,7 @@ export function createAuthorizer<
           action,
           context: boundContext,
           startedAt: now,
+          currentTime: sampleClock,
           ...(signal === undefined ? {} : { signal }),
         };
         if (signal?.aborted) return { outcome: "indeterminate", code: "cancelled" };
@@ -526,22 +692,21 @@ export function createAuthorizer<
         if (result.status === "miss") return { outcome: "indeterminate", code: "evidence-incomplete" };
         if (result.status === "unavailable") return { outcome: "indeterminate", code: "evidence-unavailable" };
         if (result.status === "unacceptable") return { outcome: "indeterminate", code: result.code };
-        const receipt = result.selected[0]!;
         const at = sampleClock();
-        const sourceSnapshot = receipt.evidence.snapshot;
-        const snapshot = exact
-          ? { facts: sourceSnapshot.facts, knownActions: [...sourceSnapshot.knownActions, action] }
-          : sourceSnapshot;
-        const decision = evaluate({
+        if (result.selected.some((receipt) => !accepted(receipt.evidence, receipt.requirements, at))) {
+          return { outcome: "indeterminate", code: "assurance-unmet" };
+        }
+        const facts = result.selected.flatMap((receipt) => receipt.evidence.snapshot.facts);
+        const knownActions = result.selected.flatMap((receipt) => receipt.evidence.snapshot.knownActions);
+        if (exact) knownActions.push(action);
+        return evaluate({
           action,
-          snapshot,
+          snapshot: { facts, knownActions },
           at,
           scope: base.scope,
           policy: policyCopy as never,
           ...(definition.policy === undefined ? {} : { actionPolicy: definition.policy }),
         } as never);
-        if (!accepted(receipt.evidence, receipt.requirements, at)) return { outcome: "indeterminate", code: "assurance-unmet" };
-        return decision;
       };
       return {
         can: async (action: ActionCalls<Actions>) => (await run(action)).outcome === "allow",

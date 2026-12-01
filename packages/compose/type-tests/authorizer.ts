@@ -1,6 +1,8 @@
 import {
   accept,
+  all,
   createAuthorizer,
+  fallback,
   type Acceptance,
   type Source,
 } from "@mizan/compose";
@@ -26,6 +28,12 @@ const source: Source<Context> = {
 };
 const requirements: Acceptance = { consistency: "current", maxAgeMs: 500 };
 const plan = accept(source, requirements);
+const alternatives = fallback([plan, plan]);
+const contributors = all({ permissions: plan, denials: accept({
+  contribution: "denials", recognitionDomains: [], resolve: source.resolve,
+}, requirements) });
+void alternatives;
+void contributors;
 const sensitive = {
   source: plan,
   recognitionRequirements: ["catalog"],
