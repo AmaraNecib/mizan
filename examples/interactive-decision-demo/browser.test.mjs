@@ -186,6 +186,26 @@ test("Admin delete follows half-open schedule boundaries and the unrestricted to
   expect(await page.evaluate(`document.querySelector('${row}') === null`)).toBe(true);
 });
 
+test("Admin weekday delete remains denied on Saturday and Sunday", async () => {
+  await principal("admin");
+  for (const clock of ["2024-06-22T10:00:00.000Z", "2024-06-23T10:00:00.000Z"]) {
+    // Seed the public persisted demo clock, then exercise the real reloaded gallery.
+    await page.evaluate(`{ const state=JSON.parse(localStorage.getItem('mizan52.state'));state.clockTime=${JSON.stringify(clock)};localStorage.setItem('mizan52.state',JSON.stringify(state)); }`);
+    await page.reload();
+    expect(await text("#schedule-result")).toContain("no-applicable-grant");
+    expect(await page.evaluate(`document.querySelector('${row} button:nth-child(3)').disabled`)).toBe(true);
+    await principal("super-admin");
+    await page.evaluate(`window.weekendDelete=document.querySelector('${row} button:nth-child(3)')`);
+    await principal("admin");
+    await page.evaluate("window.weekendDelete.click()");
+    await page.settle();
+    expect(await text("#current-decision")).toContain("DENY");
+    expect(await text(`${row} .model-cell`)).toBe("Camry");
+    await page.reload();
+    expect(await text(`${row} .model-cell`)).toBe("Camry");
+  }
+});
+
 test("malformed persisted demo state resets to the working defaults", async () => {
   await principal("admin");
   await page.evaluate("{ const state=JSON.parse(localStorage.getItem('mizan52.state'));state.principal='invented';state.scheduleStartH=null;state.cars=[{id:1,make:'Broken',model:'Broken'}];localStorage.setItem('mizan52.state',JSON.stringify(state)); }");
