@@ -36,6 +36,7 @@ test("characterization: denied Save from a stale editor leaves car data unchange
   await crop("denied-save-trace", '[aria-labelledby="trace-heading"]');
   expect(await text("#decision-trace")).toContain("cars.update");
   expect(await text("#decision-trace")).toContain("deny");
+  expect(await page.evaluate("document.querySelectorAll('#decision-trace .trace-placeholder').length")).toBe(0);
   expect(await text(`${row} .model-cell`)).toBe("Camry");
   await crop("denied-save", ".table-section");
   await page.reload();
@@ -50,7 +51,7 @@ test("gallery uses supported explicit-deny and no-applicable-grant decisions", a
 });
 
 test("gallery explains the public contracts and browser-only trust boundary", async () => {
-  await crop("explanation", ".how-it-works");
+  await crop("explanation", ".how-body");
   expect(await text(".how-it-works")).toContain("expandRoles()");
   expect(await text(".how-it-works")).toContain("evaluate()");
   expect(await text(".security-warning")).toContain("not authentication");

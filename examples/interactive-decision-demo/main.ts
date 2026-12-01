@@ -403,6 +403,7 @@ function updateTrace(
     }
   }
 
+  trace.querySelector(".trace-placeholder")?.remove();
   trace.prepend(entry);
   while (trace.children.length > 8) {
     trace.lastElementChild?.remove();
