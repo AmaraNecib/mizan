@@ -484,6 +484,7 @@ export function fallback<Context>(plans: readonly EvidencePlan<Context>[], optio
         const result = validatePlanResolution(await plan.resolve(query), plan as EvidencePlan<unknown>, query as SourceQuery<unknown>);
         if (result.status === "complete") {
           const at = query.currentTime?.() ?? query.startedAt;
+          if (query.signal?.aborted) return { status: "miss" };
           if (result.selected.every((receipt) => accepted(receipt.evidence, receipt.requirements, at))) return result;
           sawUnacceptable = true;
           continue;
@@ -543,7 +544,7 @@ export function all<Context>(plans: Readonly<Record<string, EvidencePlan<Context
       }
       if (unavailableCode !== undefined) return { status: "unavailable", code: unavailableCode };
       if (sawUnacceptable) return { status: "unacceptable", code: "assurance-unmet" };
-      if (sawMiss) return { status: "miss" };
+      if (sawMiss || query.signal?.aborted) return { status: "miss" };
       return { status: "complete", selected };
     },
   };

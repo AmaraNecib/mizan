@@ -48,6 +48,16 @@ it("fallback distinguishes a cache miss from accepted complete-empty and stops o
 });
 
 for (const kind of ["fallback", "all"] as const) {
+  it(`does not return complete ${kind} evidence when its final child aborts`, async () => {
+    const signal = { aborted: false };
+    const final = accept(source("permissions", current => {
+      signal.aborted = true;
+      return complete(current, "permissions", []);
+    }), fresh);
+    const plan = kind === "fallback" ? fallback([final]) : all({ final });
+    await expect(plan.resolve({ ...query, signal })).resolves.toEqual({ status: "miss" });
+  });
+
   it(`stops ${kind} before a later contributor when an earlier source aborts`, async () => {
     const signal = { aborted: false };
     let laterCalls = 0;
