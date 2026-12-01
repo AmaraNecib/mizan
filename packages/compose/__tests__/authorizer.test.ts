@@ -75,6 +75,36 @@ describe("@mizan/compose one-source authorizer", () => {
     expect(calls).toBe(2);
   });
 
+  it("keeps absent and null conditions resource-free while configured conditions run", async () => {
+    let conditionCalls = 0;
+    const source: Source<unknown> = {
+      contribution: "permissions", recognitionDomains: ["catalog"],
+      resolve: async (query) => complete(query.action),
+    };
+    const plan = accept(source, requirements);
+    const authorizer = createAuthorizer({
+      policy,
+      bindContext: () => binding,
+      actions: {
+        "files.absent": { source: plan, recognitionRequirements: ["catalog"] },
+        "files.clear": { source: plan, recognitionRequirements: ["catalog"], condition: null },
+        "files.owned": {
+          source: plan, recognitionRequirements: ["catalog"],
+          condition: {
+            validate: (value: unknown): value is { id: string } => typeof value === "object" && value !== null && "id" in value,
+            test: async (_context: unknown, _resource: { id: string }) => { conditionCalls += 1; return { status: "pass" as const }; },
+          },
+        },
+      },
+      clock: () => 1_000,
+    });
+    const handle = authorizer.forContext({});
+    await expect(handle.can("files.absent")).resolves.toBe(true);
+    await expect(handle.can("files.clear")).resolves.toBe(true);
+    await expect(handle.can("files.owned", { id: "f1" })).resolves.toBe(true);
+    expect(conditionCalls).toBe(1);
+  });
+
   it("recognizes runtime keys on the explicit dynamic path", async () => {
     const authorizer = makeAuthorizer(async (query) => complete(query.action));
     const result = await authorizer.forContext({ userId: "user-1", tenantId: "tenant-a" })
@@ -155,7 +185,7 @@ describe("@mizan/compose one-source authorizer", () => {
     expect(() => createAuthorizer({
       policy,
       bindContext: () => binding,
-      actions: { "files.read": { source: accept(source, requirements), recognitionRequirements: ["catalog"], guards: [] } },
+      actions: { "files.read": { source: accept(source, requirements), recognitionRequirements: ["catalog"], guards: ["invalid"] } },
     } as never)).toThrow(AuthorizationFault);
     expect(() => createAuthorizer({
       policy: { riskLevels: ["low", "low"] },
@@ -342,6 +372,27 @@ describe("@mizan/compose one-source authorizer", () => {
     await expect(second).resolves.toMatchObject({ outcome: "allow" });
     releaseFirst();
     await expect(first).rejects.toBeInstanceOf(AuthorizationFault);
+  });
+
+  it("does not resolve a source when cancellation is queued across an empty guard check", async () => {
+    let sourceCalls = 0;
+    const source: Source<unknown> = {
+      contribution: "permissions",
+      recognitionDomains: ["catalog"],
+      resolve: async (query) => { sourceCalls += 1; return complete(query.action); },
+    };
+    const authorizer = createAuthorizer({
+      policy,
+      bindContext: () => binding,
+      actions: { "files.read": { source: accept(source, requirements), recognitionRequirements: ["catalog"] } },
+      clock: () => 1_000,
+    });
+    const controller = new AbortController();
+    queueMicrotask(() => controller.abort());
+    const decision = authorizer.forContext({}, { signal: controller.signal }).decide("files.read");
+
+    await expect(decision).resolves.toEqual({ outcome: "indeterminate", code: "cancelled" });
+    expect(sourceCalls).toBe(0);
   });
 
   it("returns cancelled when acquisition is aborted while pending", async () => {
