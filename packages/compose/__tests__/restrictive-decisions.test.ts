@@ -76,6 +76,7 @@ describe("restrictive authorizer decisions", () => {
   });
 
   it("rechecks a passing resource condition after the final guard", async () => {
+    let currentOwner = "u1";
     let conditionCalls = 0;
     const conditionResources: { id: string }[] = [];
     let guardCalls = 0;
@@ -100,7 +101,7 @@ describe("restrictive authorizer decisions", () => {
         test: async (_context: unknown, passedResource: { id: string }) => {
           conditionCalls += 1;
           conditionResources.push(passedResource);
-          return conditionCalls === 1 ? { status: "pass" as const } : { status: "deny" as const };
+          return currentOwner === "u1" ? { status: "pass" as const } : { status: "deny" as const };
         },
       },
     } } });
@@ -108,6 +109,7 @@ describe("restrictive authorizer decisions", () => {
     const pending = auth.forContext({}).decideDynamic({ action: "files.read", resource });
     await entered;
     expect(conditionCalls).toBe(1);
+    currentOwner = "u2";
     finishFinalGuard();
     await expect(pending).resolves.toEqual({ outcome: "deny", code: "condition-denied" });
     expect(conditionCalls).toBe(2);
