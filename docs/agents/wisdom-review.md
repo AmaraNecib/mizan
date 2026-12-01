@@ -9,12 +9,25 @@ change verification tiers, hosted reviews or merge authority.
 
 Run a full review monthly. A completed review sets the next due date to the
 same UTC calendar day in the following month, clamped to that month's last
-day. Review sooner when an API, workflow or owner instruction contradicts a
-lesson. Do not wait for the monthly date to fix a known contradiction.
+day. Each actual completion date becomes the new anchor; there is no retained
+original day-of-month. For example, a review on 2027-01-31 is due 2027-02-28;
+if completed on February 28, its next due date is March 28, not March 31.
+Review sooner when an API, workflow or owner instruction contradicts a lesson. Do not wait for the monthly date to fix a known contradiction.
 
-The agent working the first task on or after the due date owns the rotation
-and includes it in a PR before opening that task's PR. If another agent already
-owns a rotation, coordinate with that agent rather than edit the same files.
+The first task agent on or after the due date flags the rotation to its
+coordinating parent. That coordinator assigns exactly one rotation owner in
+the shared task thread before edits begin. Other agents receive an assignment;
+they do not race to self-claim. Record the assignment source and assignee in
+the rotation record. Include the rotation in a PR before opening the task's PR.
+
+For independent sessions without a shared coordinator, the repository owner
+assigns one agent in a comment on [issue #50](https://github.com/AmaraNecib/mizan/issues/50).
+Use that comment as the shared source of truth, even after the issue is closed.
+Until assignment, agents may report that review is overdue but must not start
+competing rotations. Only the assigning coordinator or repository owner may
+hand off ownership; record the reassignment in the same place and stop the
+previous writer before the new writer starts.
+
 The repository owner, `AmaraNecib`, is accountable for completion and resolves
 policy questions that the agent cannot settle from authoritative sources.
 If no task runs during a month, review at the next task; do not invent a
@@ -94,6 +107,7 @@ removal loses no behavioral proof. The #50 example is checked in the
 
 Status: completed, or blocked with the reason.
 Reviewer: actual person or agent. Accountable owner: AmaraNecib.
+Assignment source and assignee: shared coordinator task thread or owner comment.
 Reviewed branch and SHA: exact integration snapshot.
 Previous record: path, or initial rotation.
 Next due: YYYY-MM-DD, only after a completed rotation.
