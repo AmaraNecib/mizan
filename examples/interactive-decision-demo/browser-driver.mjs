@@ -1,24 +1,31 @@
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtempSync } from "node:fs";
+import { readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { serveGallery } from "./server.mjs";
 
 const DEFAULT_TIMEOUT_MS = 10_000;
+const systemTimers = {
+  now: () => Date.now(),
+  setTimeout: (callback, delay) => setTimeout(callback, delay),
+  clearTimeout: (timer) => clearTimeout(timer),
+  sleep: (delay) => Bun.sleep(delay),
+};
 
-function waitFor(promise, timeoutMs) {
+function waitFor(promise, timeoutMs, timers = systemTimers) {
   let timer;
   return Promise.race([
     Promise.resolve(promise).then(() => true),
-    new Promise((resolve) => { timer = setTimeout(() => resolve(false), timeoutMs); }),
-  ]).finally(() => clearTimeout(timer));
+    new Promise((resolve) => { timer = timers.setTimeout(() => resolve(false), timeoutMs); }),
+  ]).finally(() => timers.clearTimeout(timer));
 }
 
-function withTimeout(promise, timeoutMs, message) {
+function withTimeout(promise, timeoutMs, message, timers = systemTimers) {
   let timer;
   return Promise.race([
     Promise.resolve(promise),
-    new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(message)), timeoutMs); }),
-  ]).finally(() => clearTimeout(timer));
+    new Promise((_, reject) => { timer = timers.setTimeout(() => reject(new Error(message)), timeoutMs); }),
+  ]).finally(() => timers.clearTimeout(timer));
 }
 
 // Uses the browser's DevTools protocol, not a mocked DOM or authorization engine.
@@ -27,8 +34,9 @@ export class Connection {
   pending = new Map();
   errors = [];
 
-  static async open(url, { timeoutMs = DEFAULT_TIMEOUT_MS, createSocket = (address) => new WebSocket(address) } = {}) {
+  static async open(url, { timeoutMs = DEFAULT_TIMEOUT_MS, createSocket = (address) => new WebSocket(address), timers = systemTimers } = {}) {
     const connection = new Connection();
+    connection.timers = timers;
     connection.socket = createSocket(url);
     let timer;
     try {
@@ -37,14 +45,14 @@ export class Connection {
         connection.socket.onopen = accept;
         connection.socket.onerror = fail;
         connection.socket.onclose = () => fail(new Error("WebSocket closed before opening"));
-        timer = setTimeout(() => reject(new Error("WebSocket connection timed out")), timeoutMs);
+        timer = timers.setTimeout(() => reject(new Error("WebSocket connection timed out")), timeoutMs);
       });
     } catch (error) {
       try { connection.socket.close(); }
       catch (closeError) { throw new AggregateError([error, closeError], "WebSocket handshake and socket cleanup failed"); }
       throw error;
     } finally {
-      clearTimeout(timer);
+      timers.clearTimeout(timer);
     }
     connection.socket.onmessage = ({ data }) => {
       const message = JSON.parse(data);
@@ -57,29 +65,29 @@ export class Connection {
       const pending = connection.pending.get(message.id);
       if (!pending) return;
       connection.pending.delete(message.id);
-      clearTimeout(pending.timer);
+      pending.timers.clearTimeout(pending.timer);
       if (message.error) pending.reject(new Error(JSON.stringify(message.error)));
       else pending.accept(message.result);
     };
     return connection;
   }
 
-  send(method, params = {}, { timeoutMs = DEFAULT_TIMEOUT_MS } = {}) {
+  send(method, params = {}, { timeoutMs = DEFAULT_TIMEOUT_MS, timers = this.timers ?? systemTimers } = {}) {
     return new Promise((accept, reject) => {
       const id = ++this.nextId;
-      const timer = setTimeout(() => {
+      const timer = timers.setTimeout(() => {
         this.pending.delete(id);
         reject(new Error(`DevTools timed out: ${method}`));
       }, timeoutMs);
-      this.pending.set(id, { accept, reject, timer });
+      this.pending.set(id, { accept, reject, timer, timers });
       this.socket.send(JSON.stringify({ id, method, params }));
     });
   }
 
   close() {
     this.socket.close();
-    for (const { reject, timer } of this.pending.values()) {
-      clearTimeout(timer);
+    for (const { reject, timer, timers } of this.pending.values()) {
+      timers.clearTimeout(timer);
       reject(new Error("Browser connection closed"));
     }
     this.pending.clear();
@@ -100,12 +108,13 @@ async function removeProfile(directory) {
 }
 
 // A reload acknowledgement can arrive while the old document is still interactive.
-export async function reloadDocument(client, { timeoutMs = DEFAULT_TIMEOUT_MS, pollIntervalMs = 25, sleep = Bun.sleep } = {}) {
-  const deadline = Date.now() + timeoutMs;
+export async function reloadDocument(client, { timeoutMs = DEFAULT_TIMEOUT_MS, pollIntervalMs = 25, sleep, timers = systemTimers } = {}) {
+  sleep ??= timers.sleep;
+  const deadline = timers.now() + timeoutMs;
   const send = (method, params = {}) => {
-    const remaining = deadline - Date.now();
+    const remaining = deadline - timers.now();
     if (remaining <= 0) throw new Error("Reload did not commit a new main document before timeout");
-    return client.send(method, params, { timeoutMs: remaining });
+    return client.send(method, params, { timeoutMs: remaining, timers });
   };
   const mainFrame = async () => (await send("Page.getFrameTree")).frameTree.frame;
   const previous = await mainFrame();
@@ -114,13 +123,13 @@ export async function reloadDocument(client, { timeoutMs = DEFAULT_TIMEOUT_MS, p
   do {
     const frame = await mainFrame();
     if (frame.id === previous.id && frame.loaderId && frame.loaderId !== previous.loaderId) return;
-    if (Date.now() >= deadline) break;
-    await sleep(Math.min(pollIntervalMs, Math.max(0, deadline - Date.now())));
-  } while (Date.now() < deadline);
+    if (timers.now() >= deadline) break;
+    await sleep(Math.min(pollIntervalMs, Math.max(0, deadline - timers.now())));
+  } while (timers.now() < deadline);
   throw new Error("Reload did not commit a new main document");
 }
 
-export async function closeBrowser(browser, child, server, directory, remove = removeProfile, { timeoutMs = DEFAULT_TIMEOUT_MS } = {}) {
+export async function closeBrowser(browser, child, server, directory, remove = removeProfile, { timeoutMs = DEFAULT_TIMEOUT_MS, timers = systemTimers } = {}) {
   const errors = [];
   const attempt = async (cleanup) => {
     try { await cleanup(); }
@@ -131,38 +140,39 @@ export async function closeBrowser(browser, child, server, directory, remove = r
     await attempt(() => browser.send("Browser.close"));
     await attempt(() => browser.close());
   }
-  if (child && child.exitCode === null) {
-    let exited = false;
-    try { exited = await waitFor(child.exited, timeoutMs); }
-    catch (error) { errors.push(error); exited = true; }
-    exited ||= child.exitCode !== null;
-    if (!exited) {
+  let processStopped = !child || child.exitCode !== null;
+  if (child && !processStopped) {
+    try { processStopped = await waitFor(child.exited, timeoutMs, timers); }
+    catch (error) { errors.push(error); }
+    processStopped ||= child.exitCode !== null;
+    if (!processStopped) {
       await attempt(() => child.kill("SIGKILL"));
-      try { exited = await waitFor(child.exited, timeoutMs); }
-      catch (error) { errors.push(error); exited = true; }
-      exited ||= child.exitCode !== null;
-      if (!exited) errors.push(new Error("Chromium did not exit after forced termination"));
+      try { processStopped = await waitFor(child.exited, timeoutMs, timers); }
+      catch (error) { errors.push(error); }
+      processStopped ||= child.exitCode !== null;
+      if (!processStopped) errors.push(new Error(`Chromium did not exit after forced termination; profile retained at ${directory}`));
     }
   }
   if (server) await attempt(() => server.stop(true));
-  if (directory) await attempt(() => remove(directory));
+  if (directory && processStopped) await attempt(() => remove(directory));
 
   if (errors.length === 1) throw errors[0];
   if (errors.length > 1) throw new AggregateError(errors, "Browser cleanup failed");
 }
 
 export async function startBrowser({
-  connect = (url) => Connection.open(url),
+  connect = (url, options) => Connection.open(url, options),
   serve = serveGallery,
-  createProfile = () => mkdtemp(join(tmpdir(), "mizan-gallery-")),
+  createProfile = () => mkdtempSync(join(tmpdir(), "mizan-gallery-")),
   spawn = (...args) => Bun.spawn(...args),
   readDebugPort = (path) => readFile(join(path, "DevToolsActivePort"), "utf8"),
   fetchVersion = async (port, timeoutMs) => (await fetch(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.timeout(timeoutMs) })).json(),
-  fetchTargets = async (port) => (await fetch(`http://127.0.0.1:${port}/json/list`)).json(),
+  fetchTargets = async (port, timeoutMs) => (await fetch(`http://127.0.0.1:${port}/json/list`, { signal: AbortSignal.timeout(timeoutMs) })).json(),
   executable = process.env.BROWSER_EXECUTABLE ?? Bun.which("google-chrome") ?? Bun.which("chromium") ?? Bun.which("chromium-browser"),
   remove = removeProfile,
   startupTimeoutMs = DEFAULT_TIMEOUT_MS,
   exitTimeoutMs = DEFAULT_TIMEOUT_MS,
+  timers = systemTimers,
 } = {}) {
   if (!executable) throw new Error("Set BROWSER_EXECUTABLE to an installed Chromium executable. See README.md.");
   const server = serve({ root: process.env.GALLERY_ROOT ?? import.meta.dir });
@@ -170,10 +180,11 @@ export async function startBrowser({
   let child;
   let browser;
   try {
-    const startupDeadline = Date.now() + startupTimeoutMs;
-    const remainingStartupTime = () => Math.max(0, startupDeadline - Date.now());
-    const duringStartup = (operation) => withTimeout(operation, remainingStartupTime(), "Chromium startup timed out");
-    directory = await duringStartup(createProfile());
+    const startupDeadline = timers.now() + startupTimeoutMs;
+    const remainingStartupTime = () => Math.max(0, startupDeadline - timers.now());
+    const duringStartup = (operation) => withTimeout(operation, remainingStartupTime(), "Chromium startup timed out", timers);
+    directory = createProfile();
+    if (remainingStartupTime() <= 0) throw new Error("Chromium startup timed out");
     child = spawn([executable, "--headless", "--no-sandbox", "--disable-gpu", "--remote-debugging-port=0", `--user-data-dir=${directory}`, "about:blank"], { stdout: "ignore", stderr: "ignore" });
     let port;
     for (let attempt = 0; attempt < 100 && remainingStartupTime() > 0; attempt++) {
@@ -184,30 +195,41 @@ export async function startBrowser({
         if (remainingStartupTime() <= 0) throw new Error("Chromium startup timed out", { cause: error });
       }
       if (child.exitCode !== null) throw new Error(`Chromium exited: ${child.exitCode}`);
-      await duringStartup(Bun.sleep(Math.min(100, remainingStartupTime())));
+      await duringStartup(timers.sleep(Math.min(100, remainingStartupTime())));
     }
     if (!port) throw new Error("Chromium did not start before the startup deadline");
     const info = await duringStartup(fetchVersion(port, remainingStartupTime()));
-    browser = await duringStartup(connect(info.webSocketDebuggerUrl, { timeoutMs: remainingStartupTime() }));
+    browser = await duringStartup(connect(info.webSocketDebuggerUrl, { timeoutMs: remainingStartupTime(), timers }));
     return {
       async page() {
         let browserContextId;
         let client;
+        const pageDeadline = timers.now() + startupTimeoutMs;
+        const remainingPageTime = () => Math.max(0, pageDeadline - timers.now());
+        const sendDuringPageSetup = (connection, method, params = {}) => {
+          const timeoutMs = remainingPageTime();
+          if (timeoutMs <= 0) throw new Error("Browser page setup timed out");
+          return connection.send(method, params, { timeoutMs, timers });
+        };
         try {
-          ({ browserContextId } = await browser.send("Target.createBrowserContext"));
-          const { targetId } = await browser.send("Target.createTarget", { url: "about:blank", browserContextId });
-          const targets = await fetchTargets(port);
+          ({ browserContextId } = await sendDuringPageSetup(browser, "Target.createBrowserContext"));
+          const { targetId } = await sendDuringPageSetup(browser, "Target.createTarget", { url: "about:blank", browserContextId });
+          const targetTimeout = remainingPageTime();
+          if (targetTimeout <= 0) throw new Error("Browser page setup timed out");
+          const targets = await withTimeout(fetchTargets(port, targetTimeout), targetTimeout, "Timed out reading Chromium page targets", timers);
           const target = targets.find((item) => item.id === targetId);
           if (!target?.webSocketDebuggerUrl) throw new Error("Chromium did not expose the new page target");
-          client = await connect(target.webSocketDebuggerUrl, { timeoutMs: startupTimeoutMs });
-          await client.send("Runtime.enable");
-        await client.send("Page.enable");
-        await client.send("Network.enable");
-        // The gallery's optional web fonts must not make local tests depend on the internet.
-        await client.send("Network.setBlockedURLs", { urls: ["https://*"] });
-        // Screenshot capture hides scrollbars. Hide them before measuring to avoid reflow.
-        await client.send("Emulation.setScrollbarsHidden", { hidden: true });
-        await client.send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 1100, deviceScaleFactor: 1, mobile: false });
+          const connectTimeout = remainingPageTime();
+          if (connectTimeout <= 0) throw new Error("Browser page setup timed out");
+          client = await withTimeout(connect(target.webSocketDebuggerUrl, { timeoutMs: connectTimeout, timers }), connectTimeout, "Timed out connecting to Chromium page", timers);
+          await sendDuringPageSetup(client, "Runtime.enable");
+          await sendDuringPageSetup(client, "Page.enable");
+          await sendDuringPageSetup(client, "Network.enable");
+          // The gallery's optional web fonts must not make local tests depend on the internet.
+          await sendDuringPageSetup(client, "Network.setBlockedURLs", { urls: ["https://*"] });
+          // Screenshot capture hides scrollbars. Hide them before measuring to avoid reflow.
+          await sendDuringPageSetup(client, "Emulation.setScrollbarsHidden", { hidden: true });
+          await sendDuringPageSetup(client, "Emulation.setDeviceMetricsOverride", { width: 1280, height: 1100, deviceScaleFactor: 1, mobile: false });
         const page = {
           errors: client.errors,
           async evaluate(expression) {
@@ -248,7 +270,7 @@ export async function startBrowser({
             await page.settle();
           },
           async reload() {
-            await reloadDocument(client);
+            await reloadDocument(client, { timers });
             await page.wait("document.readyState === 'complete' && document.querySelectorAll('#cars-tbody tr[data-car-id]').length > 0");
             await page.evaluate("document.fonts.ready.then(() => true)");
             await page.settle();
@@ -280,12 +302,12 @@ export async function startBrowser({
         }
       },
       async close() {
-        await closeBrowser(browser, child, server, directory, remove, { timeoutMs: exitTimeoutMs });
+        await closeBrowser(browser, child, server, directory, remove, { timeoutMs: exitTimeoutMs, timers });
       },
     };
   } catch (error) {
     try {
-      await closeBrowser(browser, child, server, directory, remove, { timeoutMs: exitTimeoutMs });
+      await closeBrowser(browser, child, server, directory, remove, { timeoutMs: exitTimeoutMs, timers });
     } catch (cleanupError) {
       throw new AggregateError([error, cleanupError], "Browser startup and cleanup failed");
     }

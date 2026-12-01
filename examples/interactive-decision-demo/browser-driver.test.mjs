@@ -7,6 +7,32 @@ const deferred = () => {
   return { promise, resolve };
 };
 
+const flushMicrotasks = async () => {
+  for (let turn = 0; turn < 32; turn++) await Promise.resolve();
+};
+
+function manualTimers() {
+  let now = 0;
+  const scheduled = [];
+  return {
+    now: () => now,
+    setTimeout(callback, delay) {
+      const timer = { callback, delay, cancelled: false };
+      scheduled.push(timer);
+      return timer;
+    },
+    clearTimeout(timer) { timer.cancelled = true; },
+    sleep: async delay => { now += delay; },
+    fireNext() {
+      const timer = scheduled.find(item => !item.cancelled);
+      if (!timer) throw new Error("No pending timer");
+      timer.cancelled = true;
+      now += timer.delay;
+      timer.callback();
+    },
+  };
+}
+
 test("a reload acknowledgement alone does not establish a new main document", async () => {
   const frames = [["main", "old"], ["main", "old"], ["other", "new"], ["main", "new"]];
   const calls = [];
@@ -21,20 +47,26 @@ test("a reload acknowledgement alone does not establish a new main document", as
 
 test("a stalled WebSocket handshake times out and closes its socket", async () => {
   const calls = [];
+  const timers = manualTimers();
   const socket = { close: () => calls.push("close") };
-  await expect(Connection.open("ws://test", { timeoutMs: 5, createSocket: () => socket }))
-    .rejects.toThrow("WebSocket connection timed out");
+  const opening = Connection.open("ws://test", { timeoutMs: 5, createSocket: () => socket, timers });
+  timers.fireNext();
+  await expect(opening).rejects.toThrow("WebSocket connection timed out");
   expect(calls).toEqual(["close"]);
 });
 
 test("reload shares its deadline with a stalled DevTools command", async () => {
   const budgets = [];
-  const client = { async send(method, _params, { timeoutMs } = {}) {
+  const timers = manualTimers();
+  const client = { async send(method, _params, { timeoutMs, timers: clock } = {}) {
     budgets.push(timeoutMs);
     if (method === "Page.getFrameTree") return { frameTree: { frame: { id: "main", loaderId: "old" } } };
-    return new Promise((_, reject) => setTimeout(() => reject(new Error("DevTools command timed out")), timeoutMs));
+    return new Promise((_, reject) => clock.setTimeout(() => reject(new Error("DevTools command timed out")), timeoutMs));
   } };
-  await expect(reloadDocument(client, { timeoutMs: 5 })).rejects.toThrow("DevTools command timed out");
+  const reloading = reloadDocument(client, { timeoutMs: 5, timers });
+  await flushMicrotasks();
+  timers.fireNext();
+  await expect(reloading).rejects.toThrow("DevTools command timed out");
   expect(budgets).toHaveLength(2);
   expect(budgets[0]).toBeLessThanOrEqual(5);
   expect(budgets[1]).toBeGreaterThan(0);
@@ -46,7 +78,7 @@ test("reload rejects when the main frame has no loader ID", async () => {
     if (method === "Page.reload") return {};
     return { frameTree: { frame: { id: "main" } } };
   } };
-  await expect(reloadDocument(client, { timeoutMs: 5, pollIntervalMs: 1, sleep: async () => {} }))
+  await expect(reloadDocument(client, { timeoutMs: 5, timers: manualTimers() }))
     .rejects.toThrow("main frame has no loader ID");
 });
 
@@ -55,44 +87,47 @@ test("reload times out when the main frame loader never changes", async () => {
     if (method === "Page.reload") return {};
     return { frameTree: { frame: { id: "main", loaderId: "same" } } };
   } };
-  await expect(reloadDocument(client, { timeoutMs: 5, pollIntervalMs: 1, sleep: async () => {} }))
+  const timers = manualTimers();
+  await expect(reloadDocument(client, { timeoutMs: 5, timers }))
     .rejects.toThrow("Reload did not commit a new main document");
 });
 
-test("close bounds process exit, force-kills a stuck child, and awaits cleanup", async () => {
+test("close force-kills a stuck child and retains its live profile", async () => {
+  const timers = manualTimers();
   const exit = deferred();
-  const removal = deferred();
   const calls = [];
   const browser = { send: async () => ({}), close: () => calls.push("socket") };
   const child = { exitCode: null, kill: signal => calls.push(`kill:${signal}`), exited: exit.promise };
   const server = { stop: () => calls.push("server") };
   let settled = false;
-  const closing = closeBrowser(browser, child, server, "profile", async () => {
-    calls.push("remove");
-    await removal.promise;
-  }, { timeoutMs: 5 }).finally(() => { settled = true; });
-  try {
-    await new Promise(resolve => setTimeout(resolve, 30));
-    expect(calls).toEqual(["socket", "kill:SIGKILL", "server", "remove"]);
-    expect(settled).toBe(false);
-  } finally {
-    removal.resolve();
-  }
-  await expect(closing).rejects.toThrow("Chromium did not exit after forced termination");
+  const closing = closeBrowser(browser, child, server, "profile", async path => calls.push(`remove:${path}`), { timeoutMs: 5, timers })
+    .finally(() => { settled = true; });
+  await flushMicrotasks();
+  timers.fireNext();
+  await flushMicrotasks();
+  timers.fireNext();
+  await flushMicrotasks();
+  expect(calls).toEqual(["socket", "kill:SIGKILL", "server"]);
+  await expect(closing).rejects.toThrow("profile retained at profile");
   expect(settled).toBe(true);
 });
 
 test("startup deadline bounds a stalled DevTools port-file discovery", async () => {
   const calls = [];
-  await expect(startBrowser({
+  const timers = manualTimers();
+  const startup = startBrowser({
     executable: "fake-chromium",
     serve: () => ({ stop: () => calls.push("server") }),
-    createProfile: async () => "profile",
+    createProfile: () => "profile",
     spawn: () => ({ exitCode: 0, exited: Promise.resolve(0) }),
     readDebugPort: () => new Promise(() => {}),
     remove: async path => calls.push(path),
     startupTimeoutMs: 5,
-  })).rejects.toThrow("Chromium startup timed out");
+    timers,
+  });
+  await flushMicrotasks();
+  timers.fireNext();
+  await expect(startup).rejects.toThrow("Chromium startup timed out");
   expect(calls).toEqual(["server", "profile"]);
 });
 
@@ -100,30 +135,65 @@ test("startup failure after acquiring resources awaits server and profile cleanu
   const stop = deferred();
   const removal = deferred();
   const calls = [];
+  const timers = manualTimers();
   const failure = new Error("handshake failed");
   const startup = startBrowser({
     executable: "fake-chromium",
     serve: () => ({ stop: () => { calls.push("server"); return stop.promise; } }),
-    createProfile: async () => "profile",
+    createProfile: () => "profile",
     spawn: () => ({ exitCode: 0, exited: Promise.resolve(0), kill: () => calls.push("kill") }),
     readDebugPort: async () => "9222\n/devtools/browser/test",
     fetchVersion: async () => ({ webSocketDebuggerUrl: "ws://test" }),
     connect: async () => { throw failure; },
     remove: async () => { calls.push("profile"); await removal.promise; },
     exitTimeoutMs: 5,
+    timers,
   });
   let settled = false;
   const pending = startup.catch(error => error).finally(() => { settled = true; });
-  await new Promise(resolve => setTimeout(resolve, 10));
+  await flushMicrotasks();
   expect(calls).toEqual(["server"]);
   expect(settled).toBe(false);
   stop.resolve();
-  await new Promise(resolve => setTimeout(resolve, 0));
+  await flushMicrotasks();
   expect(calls).toEqual(["server", "profile"]);
   expect(settled).toBe(false);
   removal.resolve();
   expect(await pending).toBe(failure);
   expect(settled).toBe(true);
+});
+
+test("page setup timeout disposes the context when target discovery stalls", async () => {
+  const calls = [];
+  const timers = manualTimers();
+  const browser = {
+    async send(method) {
+      calls.push(method);
+      if (method === "Target.createBrowserContext") return { browserContextId: "context" };
+      if (method === "Target.createTarget") return { targetId: "target" };
+      return {};
+    },
+    close: () => calls.push("browser socket"),
+  };
+  const driver = await startBrowser({
+    executable: "fake-chromium",
+    serve: () => ({ stop: () => calls.push("server") }),
+    createProfile: () => "profile",
+    spawn: () => ({ exitCode: 0, exited: Promise.resolve(0) }),
+    readDebugPort: async () => "9222\n/devtools/browser/test",
+    fetchVersion: async () => ({ webSocketDebuggerUrl: "ws://test" }),
+    fetchTargets: () => new Promise(() => {}),
+    connect: async () => browser,
+    remove: async () => calls.push("profile"),
+    startupTimeoutMs: 5,
+    timers,
+  });
+  const page = driver.page();
+  await flushMicrotasks();
+  timers.fireNext();
+  await expect(page).rejects.toThrow("Timed out reading Chromium page targets");
+  expect(calls).toEqual(["Target.createBrowserContext", "Target.createTarget", "Target.disposeBrowserContext"]);
+  await driver.close();
 });
 
 test("page setup failure closes the acquired client and disposes its browser context", async () => {
@@ -141,7 +211,7 @@ test("page setup failure closes the acquired client and disposes its browser con
   const driver = await startBrowser({
     executable: "fake-chromium",
     serve: () => ({ url: new URL("http://127.0.0.1:3000"), stop: () => calls.push("server") }),
-    createProfile: async () => "profile",
+    createProfile: () => "profile",
     spawn: () => ({ exitCode: 0, exited: Promise.resolve(0) }),
     readDebugPort: async () => "9222\n/devtools/browser/test",
     fetchVersion: async () => ({ webSocketDebuggerUrl: "ws://test" }),
@@ -161,20 +231,25 @@ test("page setup failure closes the acquired client and disposes its browser con
   await driver.close();
 });
 
-test("shutdown waits for child exit before stopping the server", async () => {
+test("shutdown awaits child exit and profile cleanup before returning", async () => {
   const exit = deferred();
+  const removal = deferred();
+  const timers = manualTimers();
   const calls = [];
   const closing = closeBrowser(
     { send: async () => undefined, close: () => calls.push("socket") },
     { exitCode: null, exited: exit.promise, kill: () => calls.push("kill") },
     { stop: () => calls.push("server") },
     "profile",
-    async () => calls.push("profile"),
-    { timeoutMs: 100 },
+    async () => { calls.push("profile"); await removal.promise; },
+    { timeoutMs: 100, timers },
   );
-  await new Promise(resolve => setTimeout(resolve, 5));
+  await flushMicrotasks();
   expect(calls).toEqual(["socket"]);
   exit.resolve(0);
+  await flushMicrotasks();
+  expect(calls).toEqual(["socket", "server", "profile"]);
+  removal.resolve();
   await closing;
   expect(calls).toEqual(["socket", "server", "profile"]);
 });
