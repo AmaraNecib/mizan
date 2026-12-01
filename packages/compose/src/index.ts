@@ -480,6 +480,7 @@ export function fallback<Context>(plans: readonly EvidencePlan<Context>[], optio
       let sawUnacceptable = false;
       let unavailableCode: string | undefined;
       for (const plan of captured) {
+        if (query.signal?.aborted) return { status: "miss" };
         const result = validatePlanResolution(await plan.resolve(query), plan as EvidencePlan<unknown>, query as SourceQuery<unknown>);
         if (result.status === "complete") {
           const at = query.currentTime?.() ?? query.startedAt;
@@ -529,6 +530,7 @@ export function all<Context>(plans: Readonly<Record<string, EvidencePlan<Context
       let sawUnacceptable = false;
       let unavailableCode: string | undefined;
       for (const [, plan] of captured) {
+        if (query.signal?.aborted) return { status: "miss" };
         const result = validatePlanResolution(await plan.resolve(query), plan as EvidencePlan<unknown>, query as SourceQuery<unknown>);
         if (result.status === "complete") selected.push(...result.selected);
         else if (result.status === "unavailable") unavailableCode ??= result.code;

@@ -47,6 +47,30 @@ it("fallback distinguishes a cache miss from accepted complete-empty and stops o
   expect(events).toEqual(["cache", "primary"]);
 });
 
+for (const kind of ["fallback", "all"] as const) {
+  it(`stops ${kind} before a later contributor when an earlier source aborts`, async () => {
+    const signal = { aborted: false };
+    let laterCalls = 0;
+    const first = accept(source("permissions", current => {
+      signal.aborted = true;
+      return kind === "fallback" ? { status: "miss" } : complete(current, "permissions", []);
+    }), fresh);
+    const contribution = kind === "fallback" ? "permissions" : "denials";
+    const later = accept(source(contribution, current => {
+      laterCalls += 1;
+      return complete(current, contribution, []);
+    }), fresh);
+    const plan = kind === "fallback" ? fallback([first, later]) : all({ first, later });
+    const authorizer = createAuthorizer({
+      policy: { riskLevels: ["low"] }, bindContext: () => bound,
+      actions: { "files.read": { source: plan, recognitionRequirements: [] } }, clock: () => 100,
+    });
+    await expect(authorizer.forContext({}, { signal }).decide("files.read"))
+      .resolves.toEqual({ outcome: "indeterminate", code: "cancelled" });
+    expect(laterCalls).toBe(0);
+  });
+}
+
 it("accepts equivalent fallback domain sets in different orders without rewriting receipts", async () => {
   const miss = accept(source("permissions", () => ({ status: "miss" }), ["catalog", "roles"]), fresh);
   const answer = accept(source("permissions", current => complete(current, "permissions", [], ["roles", "catalog"]), ["roles", "catalog"]), fresh);

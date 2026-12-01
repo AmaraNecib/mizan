@@ -42,6 +42,10 @@ Compose review found that enumerable-only copies dropped checked policy fields, 
 
 **Always**: Copy checked own data descriptors, including non-enumerable fields. Reject accessors before reading discriminants. Give method callbacks isolated declaration copies and each receipt its own acceptance requirements. Bound recursive data validation and reject cycles with `AuthorizationFault`.
 
+## Check cancellation between composed callbacks
+
+A final authorizer cancellation check prevents allow but does not stop later fallback or required-source callbacks. Check the live signal before each child resolution. Stop with noncomplete evidence rather than a partial complete receipt set, so final validation cannot mistake cancelled work for malformed contribution coverage. Validate a child result that already fulfilled before moving to the next checkpoint.
+
 ## Preserve set semantics across fallback alternatives
 
 Fallback alternatives can declare identical recognition sets in different orders. Source-local declaration order remains checked by `accept`, but the selected receipt must satisfy the outer plan by set coverage. Comparing its order to the first alternative rejects a valid later answer. Keep the receipt metadata unchanged and test this through the authorizer, not only `plan.resolve`.
