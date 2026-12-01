@@ -827,7 +827,8 @@ export function createAuthorizer<
         if (checkedCondition.status === "deny") return { outcome: "deny", code: "condition-denied" };
         if (checkedCondition.status === "unavailable") return { outcome: "indeterminate", code: "condition-unavailable" };
         if (cancelled()) return { outcome: "indeterminate", code: "cancelled" };
-        if ((definition.guards?.length ?? 0) > 0) {
+        const finalGuardsRan = (definition.guards?.length ?? 0) > 0;
+        if (finalGuardsRan) {
           const finalGuardDecision = await checkGuards();
           if (finalGuardDecision) return finalGuardDecision;
         }
@@ -835,7 +836,24 @@ export function createAuthorizer<
         if (cancelled()) return { outcome: "indeterminate", code: "cancelled" };
         if (guardDeadlines.some((deadline) => finalAt >= deadline)) return { outcome: "indeterminate", code: "guard-expired" };
         if (result.selected.some((receipt) => !accepted(receipt.evidence, receipt.requirements, finalAt))) return { outcome: "indeterminate", code: "assurance-unmet" };
-        return evaluateAt(finalAt);
+        const finalDecision = evaluateAt(finalAt);
+        if (finalDecision.outcome !== "allow" || !finalGuardsRan) return finalDecision;
+        let rawFinalCondition: unknown;
+        try {
+          rawFinalCondition = await condition.test(boundContext, resource);
+        } catch (error) {
+          if (cancelled()) return { outcome: "indeterminate", code: "cancelled" };
+          throw error;
+        }
+        const checkedFinalCondition = readConditionOutcome(rawFinalCondition);
+        if (cancelled()) return { outcome: "indeterminate", code: "cancelled" };
+        if (checkedFinalCondition.status === "deny") return { outcome: "deny", code: "condition-denied" };
+        if (checkedFinalCondition.status === "unavailable") return { outcome: "indeterminate", code: "condition-unavailable" };
+        const afterConditionAt = sampleClock();
+        if (cancelled()) return { outcome: "indeterminate", code: "cancelled" };
+        if (guardDeadlines.some((deadline) => afterConditionAt >= deadline)) return { outcome: "indeterminate", code: "guard-expired" };
+        if (result.selected.some((receipt) => !accepted(receipt.evidence, receipt.requirements, afterConditionAt))) return { outcome: "indeterminate", code: "assurance-unmet" };
+        return evaluateAt(afterConditionAt);
       };
       return {
         can: async (...args: ActionCalls<Actions>) => (await run(args[0], args[1], args.length > 1)).outcome === "allow",

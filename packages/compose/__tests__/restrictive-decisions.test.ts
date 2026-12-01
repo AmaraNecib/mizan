@@ -75,6 +75,229 @@ describe("restrictive authorizer decisions", () => {
       .resolves.toEqual({ outcome: "deny", code: "explicit-deny" });
   });
 
+  it("rechecks a passing resource condition after the final guard", async () => {
+    let conditionCalls = 0;
+    const conditionResources: { id: string }[] = [];
+    let guardCalls = 0;
+    let finishFinalGuard!: () => void;
+    let finalGuardEntered!: () => void;
+    const entered = new Promise<void>((resolve) => { finalGuardEntered = resolve; });
+    const finalGuard = new Promise<void>((resolve) => { finishFinalGuard = resolve; });
+    const auth = fixture({ actions: { "files.read": {
+      source: accept({ contribution: "permissions", recognitionDomains: [], resolve: (query) => ({
+        status: "complete", binding: { ...binding, action: query.action }, contribution: "permissions", recognitionDomains: [],
+        snapshot: { facts: [{ permission: query.action, effect: "grant" }], knownActions: [query.action] },
+        assurance: { consistency: "current", dataAsOf: query.startedAt },
+      }) }, requirements), recognitionRequirements: [], guards: [async () => {
+        guardCalls += 1;
+        if (guardCalls === 3) {
+          finalGuardEntered();
+          await finalGuard;
+        }
+        return { status: "pass" as const };
+      }], condition: {
+        validate: (value: unknown): value is { id: string } => typeof value === "object" && value !== null && "id" in value,
+        test: async (_context: unknown, passedResource: { id: string }) => {
+          conditionCalls += 1;
+          conditionResources.push(passedResource);
+          return conditionCalls === 1 ? { status: "pass" as const } : { status: "deny" as const };
+        },
+      },
+    } } });
+    const resource = { id: "r1" };
+    const pending = auth.forContext({}).decideDynamic({ action: "files.read", resource });
+    await entered;
+    expect(conditionCalls).toBe(1);
+    finishFinalGuard();
+    await expect(pending).resolves.toEqual({ outcome: "deny", code: "condition-denied" });
+    expect(conditionCalls).toBe(2);
+    expect(conditionResources).toEqual([resource, resource]);
+    expect(conditionResources[0]).toBe(resource);
+    expect(conditionResources[1]).toBe(resource);
+    expect(guardCalls).toBe(3);
+  });
+
+  it("short-circuits final guard failures and only rechecks conditions after final guards", async () => {
+    for (const outcome of [
+      { status: "deny" as const, expected: { outcome: "deny", code: "guard-denied" } },
+      { status: "unavailable" as const, expected: { outcome: "indeterminate", code: "guard-unavailable" } },
+    ]) {
+      let guardCalls = 0;
+      let conditionCalls = 0;
+      const auth = fixture({ actions: { "files.read": {
+        source: accept({ contribution: "permissions", recognitionDomains: [], resolve: (query) => ({
+          status: "complete", binding: { ...binding, action: query.action }, contribution: "permissions", recognitionDomains: [],
+          snapshot: { facts: [{ permission: query.action, effect: "grant" }], knownActions: [query.action] },
+          assurance: { consistency: "current", dataAsOf: query.startedAt },
+        }) }, requirements), recognitionRequirements: [], guards: [() => {
+          guardCalls += 1;
+          return guardCalls === 3 ? { status: outcome.status, code: "final-guard" } : { status: "pass" };
+        }], condition: {
+          validate: (value: unknown): value is { id: string } => typeof value === "object" && value !== null && "id" in value,
+          test: async () => { conditionCalls += 1; return { status: "pass" as const }; },
+        },
+      } } });
+      await expect(auth.forContext({}).decideDynamic({ action: "files.read", resource: { id: "r1" } }))
+        .resolves.toEqual(outcome.expected);
+      expect(guardCalls).toBe(3);
+      expect(conditionCalls).toBe(1);
+    }
+
+    let conditionCalls = 0;
+    const noGuardAuth = fixture({ actions: { "files.read": {
+      source: accept({ contribution: "permissions", recognitionDomains: [], resolve: (query) => ({
+        status: "complete", binding: { ...binding, action: query.action }, contribution: "permissions", recognitionDomains: [],
+        snapshot: { facts: [{ permission: query.action, effect: "grant" }], knownActions: [query.action] },
+        assurance: { consistency: "current", dataAsOf: query.startedAt },
+      }) }, requirements), recognitionRequirements: [], condition: {
+        validate: (value: unknown): value is { id: string } => typeof value === "object" && value !== null && "id" in value,
+        test: async () => { conditionCalls += 1; return { status: "pass" as const }; },
+      },
+    } } });
+    await expect(noGuardAuth.forContext({}).decideDynamic({ action: "files.read", resource: { id: "r1" } }))
+      .resolves.toMatchObject({ outcome: "allow" });
+    expect(conditionCalls).toBe(1);
+  });
+
+  it("uses the final condition result and rechecks receipt and evaluator state afterward", async () => {
+    let now = 1_000;
+    let conditionCalls = 0;
+    const auth = fixture({
+      clock: () => now,
+      actions: { "files.read": {
+        source: accept({ contribution: "permissions", recognitionDomains: [], resolve: (query) => ({
+          status: "complete", binding: { ...binding, action: query.action }, contribution: "permissions", recognitionDomains: [],
+          snapshot: { facts: [
+            { permission: query.action, effect: "grant" }, { permission: query.action, effect: "deny", startsAt: 1_002 },
+          ], knownActions: [query.action] },
+          assurance: { consistency: "current", dataAsOf: query.startedAt },
+        }) }, { consistency: "current", maxAgeMs: 10 }), recognitionRequirements: [], guards: [() => ({ status: "pass" })], condition: {
+          validate: (value: unknown): value is { id: string } => typeof value === "object" && value !== null && "id" in value,
+          test: async () => {
+            conditionCalls += 1;
+            if (conditionCalls === 2) now = 1_002;
+            return { status: "pass" as const };
+          },
+        },
+      } },
+    });
+    await expect(auth.forContext({}).decideDynamic({ action: "files.read", resource: { id: "r1" } }))
+      .resolves.toEqual({ outcome: "deny", code: "explicit-deny" });
+    expect(conditionCalls).toBe(2);
+
+    now = 1_000;
+    conditionCalls = 0;
+    const expiring = fixture({
+      clock: () => now,
+      actions: { "files.read": {
+        source: accept({ contribution: "permissions", recognitionDomains: [], resolve: (query) => ({
+          status: "complete", binding: { ...binding, action: query.action }, contribution: "permissions", recognitionDomains: [],
+          snapshot: { facts: [{ permission: query.action, effect: "grant" }], knownActions: [query.action] },
+          assurance: { consistency: "current", dataAsOf: query.startedAt },
+        }) }, { consistency: "current", maxAgeMs: 0 }), recognitionRequirements: [], guards: [() => ({ status: "pass" })], condition: {
+          validate: (value: unknown): value is { id: string } => typeof value === "object" && value !== null && "id" in value,
+          test: async () => {
+            conditionCalls += 1;
+            if (conditionCalls === 2) now = 1_001;
+            return { status: "pass" as const };
+          },
+        },
+      } },
+    });
+    await expect(expiring.forContext({}).decideDynamic({ action: "files.read", resource: { id: "r1" } }))
+      .resolves.toEqual({ outcome: "indeterminate", code: "assurance-unmet" });
+    expect(conditionCalls).toBe(2);
+
+    now = 1_000;
+    conditionCalls = 0;
+    const deadlineAuth = fixture({
+      clock: () => now,
+      actions: { "files.read": {
+        source: accept({ contribution: "permissions", recognitionDomains: [], resolve: (query) => ({
+          status: "complete", binding: { ...binding, action: query.action }, contribution: "permissions", recognitionDomains: [],
+          snapshot: { facts: [{ permission: query.action, effect: "grant" }], knownActions: [query.action] },
+          assurance: { consistency: "current", dataAsOf: query.startedAt },
+        }) }, requirements), recognitionRequirements: [], guards: [() => ({ status: "pass", validUntil: 1_001 })], condition: {
+          validate: (value: unknown): value is { id: string } => typeof value === "object" && value !== null && "id" in value,
+          test: async () => {
+            conditionCalls += 1;
+            if (conditionCalls === 2) now = 1_001;
+            return { status: "pass" as const };
+          },
+        },
+      } },
+    });
+    await expect(deadlineAuth.forContext({}).decideDynamic({ action: "files.read", resource: { id: "r1" } }))
+      .resolves.toEqual({ outcome: "indeterminate", code: "guard-expired" });
+    expect(conditionCalls).toBe(2);
+  });
+
+  it("preserves final condition unavailability, cancellation, and malformed-result faults", async () => {
+    let calls = 0;
+    const unavailable = fixture({ actions: { "files.read": {
+      source: accept({ contribution: "permissions", recognitionDomains: [], resolve: (query) => ({
+        status: "complete", binding: { ...binding, action: query.action }, contribution: "permissions", recognitionDomains: [],
+        snapshot: { facts: [{ permission: query.action, effect: "grant" }], knownActions: [query.action] },
+        assurance: { consistency: "current", dataAsOf: query.startedAt },
+      }) }, requirements), recognitionRequirements: [], guards: [() => ({ status: "pass" })], condition: {
+        validate: (value: unknown): value is { id: string } => typeof value === "object" && value !== null && "id" in value,
+        test: async () => { calls += 1; return calls === 1 ? { status: "pass" as const } : { status: "unavailable" as const, code: "offline" }; },
+      },
+    } } });
+    await expect(unavailable.forContext({}).decideDynamic({ action: "files.read", resource: { id: "r1" } }))
+      .resolves.toEqual({ outcome: "indeterminate", code: "condition-unavailable" });
+
+    calls = 0;
+    let fulfillMalformed!: (value: unknown) => void;
+    let malformedEntered!: () => void;
+    const malformedWait = new Promise<void>((resolve) => { malformedEntered = resolve; });
+    const malformedAuth = fixture({ actions: { "files.read": {
+      source: accept({ contribution: "permissions", recognitionDomains: [], resolve: (query) => ({
+        status: "complete", binding: { ...binding, action: query.action }, contribution: "permissions", recognitionDomains: [],
+        snapshot: { facts: [{ permission: query.action, effect: "grant" }], knownActions: [query.action] },
+        assurance: { consistency: "current", dataAsOf: query.startedAt },
+      }) }, requirements), recognitionRequirements: [], guards: [() => ({ status: "pass" })], condition: {
+        validate: (value: unknown): value is { id: string } => typeof value === "object" && value !== null && "id" in value,
+        test: async () => {
+          calls += 1;
+          if (calls === 1) return { status: "pass" as const };
+          return new Promise<unknown>((resolve) => { fulfillMalformed = resolve; malformedEntered(); });
+        },
+      },
+    } } });
+    const controller = new AbortController();
+    const pending = malformedAuth.forContext({}, { signal: controller.signal })
+      .decideDynamic({ action: "files.read", resource: { id: "r1" } });
+    await malformedWait;
+    controller.abort();
+    fulfillMalformed({ status: "broken" });
+    await expect(pending).rejects.toBeInstanceOf(AuthorizationFault);
+
+    calls = 0;
+    let rejectFinal!: (error: Error) => void;
+    let finalEntered!: () => void;
+    const entered = new Promise<void>((resolve) => { finalEntered = resolve; });
+    const failure = new Error("final condition failure");
+    const rejecting = fixture({ actions: { "files.read": {
+      source: accept({ contribution: "permissions", recognitionDomains: [], resolve: (query) => ({
+        status: "complete", binding: { ...binding, action: query.action }, contribution: "permissions", recognitionDomains: [],
+        snapshot: { facts: [{ permission: query.action, effect: "grant" }], knownActions: [query.action] },
+        assurance: { consistency: "current", dataAsOf: query.startedAt },
+      }) }, requirements), recognitionRequirements: [], guards: [() => ({ status: "pass" })], condition: {
+        validate: (value: unknown): value is { id: string } => typeof value === "object" && value !== null && "id" in value,
+        test: () => ++calls === 1 ? Promise.resolve({ status: "pass" as const })
+          : new Promise<never>((_resolve, reject) => { rejectFinal = reject; finalEntered(); }),
+      },
+    } } });
+    const cancelController = new AbortController();
+    const cancelPending = rejecting.forContext({}, { signal: cancelController.signal })
+      .decideDynamic({ action: "files.read", resource: { id: "r1" } });
+    await entered;
+    cancelController.abort();
+    rejectFinal(failure);
+    await expect(cancelPending).resolves.toEqual({ outcome: "indeterminate", code: "cancelled" });
+  });
+
   it("rejects receipts that expire while a resource condition is pending", async () => {
     let now = 1_000;
     const auth = fixture({
