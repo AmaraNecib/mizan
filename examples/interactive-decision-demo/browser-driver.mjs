@@ -90,12 +90,23 @@ export class Connection {
   }
 
   close() {
-    this.socket.close();
-    for (const { reject, timer, timers } of this.pending.values()) {
-      timers.clearTimeout(timer);
+    let socketError;
+    try { this.socket.close(); }
+    catch (error) { socketError = error; }
+
+    const pendingRequests = [...this.pending.values()];
+    this.pending.clear();
+    const cleanupErrors = [];
+    for (const { reject, timer, timers } of pendingRequests) {
+      try { timers.clearTimeout(timer); }
+      catch (error) { cleanupErrors.push(error); }
       reject(new Error("Browser connection closed"));
     }
-    this.pending.clear();
+
+    if (socketError && cleanupErrors.length) throw new AggregateError([socketError, ...cleanupErrors], "Browser socket cleanup failed");
+    if (socketError) throw socketError;
+    if (cleanupErrors.length === 1) throw cleanupErrors[0];
+    if (cleanupErrors.length > 1) throw new AggregateError(cleanupErrors, "Browser request cleanup failed");
   }
 }
 

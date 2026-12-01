@@ -65,6 +65,19 @@ test("a synchronous socket send failure clears its pending request and timer", a
   expect(() => timers.fireNext()).toThrow("No pending timer");
 });
 
+test("a throwing socket close still settles and clears pending DevTools requests", async () => {
+  const timers = manualTimers();
+  const failure = new Error("socket close failed");
+  const connection = new Connection();
+  connection.socket = { send: () => {}, close: () => { throw failure; } };
+  const request = connection.send("Browser.close", {}, { timers });
+  expect(connection.pending.size).toBe(1);
+  expect(() => connection.close()).toThrow(failure);
+  expect(connection.pending.size).toBe(0);
+  expect(() => timers.fireNext()).toThrow("No pending timer");
+  await expect(request).rejects.toThrow("Browser connection closed");
+});
+
 test("reload shares its deadline with a stalled DevTools command", async () => {
   const budgets = [];
   const timers = manualTimers();
