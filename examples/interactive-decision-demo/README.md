@@ -1,77 +1,89 @@
 # Authorization Decision Ledger
 
-An interactive authorization playground demonstrating Mizan's decision layer.
-Switch between three principals, observe how protected actions resolve, and
-explain **why** — all through real `@mizan/core` + `@mizan/memory` evaluations.
+Run the existing browser gallery with public `@mizan/core` evaluation and
+`@mizan/core/normalization` role expansion. No credentials or external services
+are required.
 
-## Quick start
+## Run locally
+
+From the repository root:
 
 ```bash
-# 1. Install dependencies (from repository root)
-bun install
-
-# 2. Build the demo
-cd examples/interactive-decision-demo
-bun run build
-
-# 3. Serve over HTTP — opening index.html via file:// will NOT work
-#    because the browser enforces CORS on ES-module-style bundler output.
-#    Use any static server:
-bunx serve .
-#    or: npx http-server .
-#    or: bunx http-server .
+bun install --frozen-lockfile
+bun run --filter=@mizan/interactive-decision-demo dev
 ```
 
-Then open **http://localhost:3000** (or whatever port your server uses) in a browser.
+Open http://127.0.0.1:3000. The included loopback-only Bun server needs no
+additional package. Set `PORT` to use a different port. The bundle uses the
+workspace's public source exports, so a fresh checkout does not need prebuilt
+package artifacts. Opening `index.html` through `file://` is unsupported.
 
-## What it demonstrates
-
-| Concept | Implementation |
-|---------|---------------|
-| **Three principals** | Super Admin (full access + policy management), Admin (read/create/update plus schedule-controlled delete), Support (restricted) |
-| **Protected actions** | Every cars-table click calls `decide()` through Mizan before mutating state |
-| **Denial reasons** | `matching-denial` for the delete override, `no-grant` for missing update permission |
-| **Decision banner** | Current decision shown above the fold: actor, action, ALLOW/DENY, reason |
-| **Decision trace** | Running log of every evaluation, visible below the table |
-| **Policy editor** | Super Admin only — grant/revoke Support's update, add/remove delete-deny override |
-| **Temporal schedule** | Configurable business hours with controllable evaluation clock; `outside-schedule` when outside |
-| **Presentation mode** | Denied table actions shown disabled with reason, or hidden entirely |
-| **Security disclaimer** | Explicit statement that UI toggles don't enforce — production must check server-side |
-
-## Permission matrix
+## Preserved scenarios
 
 | Permission | Super Admin | Admin | Support |
-|-----------|-------------|-------|---------|
-| `cars.read` | ✅ | ✅ | ✅ |
-| `cars.create` | ✅ | ✅ | ✅ |
-| `cars.update` | ✅ | ✅ | ❌ `no-grant` |
-| `cars.delete` | ✅ | ✅ (schedule) | ❌ `matching-denial` |
-| `manage-policy` | ✅ | ❌ `no-grant` | ❌ `no-grant` |
-## How the schedule works
+|---|---|---|---|
+| `cars.read` | Allow | Allow | Allow |
+| `cars.create` | Allow | Allow | Allow |
+| `cars.update` | Allow | Allow | Deny until directly granted |
+| `cars.delete` | Allow | Allow inside configured schedule | Explicit denial until removed |
+| `manage-policy` | Allow | Deny | Deny |
 
-Super Admin can enable/disable the schedule restriction on Admin's `cars.delete`
-and adjust the UTC business-hours window. A controllable evaluation clock
-advances or rewinds time — within hours the permission allows, outside it
-returns `outside-schedule`. Admin and Support can see the schedule status but
-cannot modify the settings.
+1. Switch principals to compare evaluated permissions and table actions. Switching closes editors and clears the previous actor's banner and trace.
+2. As Super Admin, grant Support update or remove its delete denial. Switch to Support to try the resulting actions.
+3. Change Admin's UTC weekday delete window or advance the demo clock. Start is inclusive, end is exclusive. Overnight windows belong to the starting weekday; equal start and end means an empty window. Disable the schedule to make Admin delete unrestricted.
+4. Choose disabled or hidden denied table actions. This changes presentation, not permission.
+5. Reload to restore car data, policy settings, clock, principal and presentation from localStorage on the same origin. Reset demo restores defaults. Invalid saved state falls back to defaults. Unsaved editor drafts survive display refreshes, but not principal changes or reloads.
 
-The schedule restriction is enforced by the real Mizan `cars.delete` decision
-evaluated at the demo clock time. Changes to the schedule are separately gated
-by the real Mizan `manage-policy` decision, so non-Super Admin users are blocked
-by the authorization engine, not just by disabled UI controls.
+## Contracts used
 
-## Stack
+`expandRoles()` preserves the optional `schedules` restriction on Admin's
+`scheduled-delete` role assignment. The result combines role grants and the
+demo's direct Support grants/denials. `evaluate()` receives that complete
+snapshot, an explicit `knownActions` catalog and integer epoch milliseconds
+from the demo clock. Every protected mutation re-evaluates immediately before
+changing local state, including an editor's Save.
 
-- Plain TypeScript + semantic HTML + CSS (no React, Vite, TanStack, UI kit)
-- `bun build` for compilation
-- `@mizan/core` for all authorization evaluation
-- `@mizan/memory` MemoryAdapter for role-based grants
-- Custom `MutablePolicySource` for runtime policy controls
+The displayed codes are the public evaluator's `explicit-deny`,
+`no-applicable-grant` and `granted`. An inactive schedule removes a grant; the
+gallery does not invent an `outside-schedule` result code. `contract-error` is
+a local display fallback for a developer fault, not an engine denial code.
+The trace is demo-owned display history, not a library evidence receipt.
 
-## Production caveat
+## Browser interaction tests
 
-This demo's policy editor modifies **in-memory state only**. A production
-application would:
-1. Store policy in a database or policy-as-code engine
-2. Repeat every Mizan `decide()` call on the server or API boundary
-3. Never rely on UI hiding or disabling for enforcement
+Use an already installed Chromium browser. The driver auto-detects
+`google-chrome`, `chromium` or `chromium-browser` on PATH, or accepts an exact
+executable through `BROWSER_EXECUTABLE`. Missing Chromium fails the test setup;
+the suite is not silently skipped. No browser package is downloaded.
+
+```bash
+# Bash example. PowerShell: $env:BROWSER_EXECUTABLE = 'C:/path/to/chrome.exe'
+export BROWSER_EXECUTABLE=/path/to/chromium
+bun run --filter=@mizan/interactive-decision-demo test
+```
+
+The same tests run through root `bun run test`. Each case opens an isolated
+browser context and uses the real built gallery and evaluator. Pointer clicks
+use DevTools input events. Hidden/disabled-control and detached-Save cases
+explicitly dispatch adversarial DOM events to prove the decision is rechecked.
+All current principals can create; there is no fabricated denied-create policy.
+Tests cover create, update, delete, denial rollback, time boundaries, refresh,
+local persistence, reset and error-free page execution.
+
+Set `GALLERY_EVIDENCE_DIR` to a directory to capture element-cropped PNGs for
+changed displays. `GALLERY_ROOT` can serve a separately built historical gallery
+for reproducible before evidence. These are test-runner settings, not application
+configuration. Run browser tests, builds and full suites through the heavy-work
+queue when using the repository agent workflow.
+
+## Production boundary
+
+The principal selector is not authentication. Policy, car data and the clock
+are controlled by the browser user. LocalStorage is demo convenience, not trusted
+authorization evidence. These checks demonstrate the contracts but cannot secure
+production data.
+
+A production host must authenticate the principal, obtain complete trusted facts,
+use trusted time and repeat evaluation at its server or API boundary, coordinated
+with the write. This example does not implement a server enforcement endpoint,
+a database transaction, distributed revocation or authorization/write atomicity.

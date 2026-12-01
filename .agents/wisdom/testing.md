@@ -1,5 +1,11 @@
 # Testing Wisdom
 
+## Gallery saves need interaction characterization
+
+The historical gallery already rechecked update permission at Save. Opening an editor as Admin, switching to Support, then dispatching a retained Save click denied the mutation and kept the car unchanged. The actual defects were stale trace output, restored controls and drafts lost during refresh.
+
+**Always**: Exercise the real browser before naming a regression. Keep a passing authorization case as characterization, and use separate failing assertions for display defects. Browser tests should isolate storage, wait for stable layout before pointer input and avoid depending on optional remote fonts.
+
 ## Await all async assertions (🟡 Minor / false-positive risk)
 
 Created: 2026-07-19. Date source: first recorded on develop at `e15bb6c`. Reviewed: 2026-12-01.
@@ -57,3 +63,9 @@ evidence. Test count alone neither proves diversity nor proves duplication.
 Created: 2026-07-19. Date source: first recorded on develop at `e15bb6c`. Reviewed: 2026-12-01.
 
 Test that a denial from source B overrides a grant from source A, not just within the same source list. The cross-source case is the one that most easily regresses.
+
+## Control lifecycle deadlines with fake timers
+
+Short real-time sleeps made browser-driver timeout tests sensitive to a busy event loop. The driver accepts an injected clock and timers for bounded waits.
+
+**Always**: use manual timers and deferred promises to trigger timeout and cleanup stages. Assert each asynchronous cleanup finishes before its operation settles.

@@ -164,22 +164,22 @@
           <h2 id="how-heading" class="section-title">How Mizan decides</h2>
           <div class="how-body">
             <p>
-              <strong>Adapters provide facts; Mizan makes the final decision.</strong>
-              The <code>MemoryAdapter</code> and demo-only mutable sources supply
-              authorization facts — role definitions, assignments, and per-principal
-              overrides. <strong>@mizan/core</strong> collects those facts, evaluates
-              them against the requested permission, scope, temporal window, and
-              schedule, then returns an explainable <code>allow</code> or
-              <code>deny</code> with a stable reason code.
+              <strong>The demo supplies complete facts; Mizan evaluates them.</strong>
+              <code>expandRoles()</code> from <code>@mizan/core/normalization</code>
+              preserves role-assignment restrictions alongside direct grants and denials.
+              <code>evaluate()</code> checks those facts, explicit known actions and
+              the demo clock. Admin's delete assignment uses plural <code>schedules</code>
+              with UTC weekday windows. A matching denial returns <code>explicit-deny</code>;
+              no active grant returns <code>no-applicable-grant</code>.
             </p>
             <p class="security-warning">
-              ⚠ <strong>Production security:</strong> Hiding or disabling a button
-              in the browser does <em>not</em> enforce authorization. Every protected
-              action in this demo calls the real Mizan <code>decide()</code> before
-              mutating state — the same pattern a production application
-              <strong>must repeat on its server or API boundary</strong>. The policy
-              editor modifies demo-only in-memory state and is not a real policy
-              administration interface.
+              <strong>Browser demo, not production enforcement.</strong>
+              The principal selector is not authentication. Local policy, clock and
+              saved data are editable by the browser user. Protected mutations recheck
+              Mizan at Save or Delete, but this cannot secure a production application.
+              Authenticate the principal and recheck trusted facts at the
+              <strong>server or API boundary</strong>, coordinated with the write.
+              Hiding or disabling a button changes presentation only.
             </p>
           </div>
         </section>
