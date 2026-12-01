@@ -255,7 +255,7 @@ function dataStatus(value: unknown, label: string): unknown {
   if (!descriptor || !("value" in descriptor)) fault(`${label} status must be an own data property`);
   return descriptor.value;
 }
-function validatePlanResolution(value: unknown, plan: EvidencePlan<unknown>, query: SourceQuery<unknown>): PlanResolution {
+function validatePlanResolution(value: unknown, plan: EvidencePlan<unknown>, query: SourceQuery<unknown>, budget = snapshotBudget()): PlanResolution {
   const status = dataStatus(value, "Evidence plan");
   if (!isRecord(value)) fault("Evidence plan returned a malformed result");
   if (status === "miss") {
@@ -287,7 +287,6 @@ function validatePlanResolution(value: unknown, plan: EvidencePlan<unknown>, que
   const selectedContributions = new Set<string>();
   const selectedDomains = new Set<string>();
   const receipts: Receipt[] = [];
-  const budget = snapshotBudget();
   for (let index = 0; index < selected.length; index += 1) {
     const descriptor = Object.getOwnPropertyDescriptor(selected, String(index));
     if (!descriptor || !("value" in descriptor)) fault("Selected evidence receipts cannot contain holes or accessors");
@@ -527,12 +526,13 @@ export function all<Context>(plans: Readonly<Record<string, EvidencePlan<Context
     recognitionDomains,
     resolve: async (query) => {
       const selected: Receipt[] = [];
+      const budget = snapshotBudget();
       let sawMiss = false;
       let sawUnacceptable = false;
       let unavailableCode: string | undefined;
       for (const [, plan] of captured) {
         if (query.signal?.aborted) return { status: "miss" };
-        const result = validatePlanResolution(await plan.resolve(query), plan as EvidencePlan<unknown>, query as SourceQuery<unknown>);
+        const result = validatePlanResolution(await plan.resolve(query), plan as EvidencePlan<unknown>, query as SourceQuery<unknown>, budget);
         if (result.status === "complete") selected.push(...result.selected);
         else if (result.status === "unavailable") unavailableCode ??= result.code;
         else if (result.status === "unacceptable") sawUnacceptable = true;
