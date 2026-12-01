@@ -69,6 +69,37 @@ async function removeProfile(directory) {
   }
 }
 
+// A reload acknowledgement can arrive while the old document is still interactive.
+export async function reloadDocument(client) {
+  const mainFrame = async () => (await client.send("Page.getFrameTree")).frameTree.frame;
+  const previous = await mainFrame();
+  await client.send("Page.reload", { loaderId: previous.loaderId });
+  for (let attempt = 0; attempt < 400; attempt++) {
+    const frame = await mainFrame();
+    if (frame.id === previous.id && frame.loaderId && frame.loaderId !== previous.loaderId) return;
+    await Bun.sleep(25);
+  }
+  throw new Error("Reload did not commit a new main document");
+}
+
+export async function closeBrowser(browser, child, server, directory, remove = removeProfile) {
+  try {
+    await browser.send("Browser.close");
+  } catch (error) {
+    if (child.exitCode === null) child.kill();
+    throw error;
+  } finally {
+    try { browser.close(); }
+    finally {
+      try { await child.exited; }
+      finally {
+        try { server.stop(true); }
+        finally { await remove(directory); }
+      }
+    }
+  }
+}
+
 export async function startBrowser() {
   const executable = process.env.BROWSER_EXECUTABLE ?? Bun.which("google-chrome") ?? Bun.which("chromium") ?? Bun.which("chromium-browser");
   if (!executable) throw new Error("Set BROWSER_EXECUTABLE to an installed Chromium executable. See README.md.");
@@ -144,7 +175,7 @@ export async function startBrowser() {
             await page.settle();
           },
           async reload() {
-            await client.send("Page.reload");
+            await reloadDocument(client);
             await page.wait("document.readyState === 'complete' && document.querySelectorAll('#cars-tbody tr[data-car-id]').length > 0");
             await page.evaluate("document.fonts.ready.then(() => true)");
             await page.settle();
@@ -166,11 +197,7 @@ export async function startBrowser() {
         return page;
       },
       async close() {
-        await browser.send("Browser.close");
-        browser.close();
-        await child.exited;
-        server.stop(true);
-        await removeProfile(directory);
+        await closeBrowser(browser, child, server, directory);
       },
     };
   } catch (error) {

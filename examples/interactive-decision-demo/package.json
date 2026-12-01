@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "build": "cd ../.. && bun build --conditions=bun examples/interactive-decision-demo/main.ts --outdir=examples/interactive-decision-demo/dist",
-    "test": "bun run build && bun test browser.test.mjs",
+    "test": "bun run build && bun test browser.test.mjs browser-driver.test.mjs",
     "lint": "tsc --noEmit -p tsconfig.json && node --check browser-driver.mjs && node --check browser.test.mjs && node --check server.mjs",
     "clean": "rm -rf dist",
     "typecheck": "tsc --noEmit -p tsconfig.json",
