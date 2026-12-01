@@ -74,9 +74,10 @@ export type ActionDefinition<Context, Risk extends string, Resource = never> = {
   readonly source: EvidencePlan<Context>;
   readonly recognitionRequirements: readonly string[];
   readonly guards?: readonly Guard<Context>[];
-  readonly condition?: [Resource] extends [never] ? null : ResourceCondition<Context, Resource> | null;
   readonly policy?: ActionPolicy<Risk>;
-};
+} & ([Resource] extends [never]
+  ? { readonly condition?: null }
+  : { readonly condition: ResourceCondition<Context, Resource> });
 export type RouteDefinition<Context, Risk extends string, Resource = never> = ActionDefinition<Context, Risk, Resource>;
 type ResourceOf<Definition> = Definition extends { readonly condition?: infer Condition }
   ? [NonNullable<Condition>] extends [never] ? never
@@ -778,6 +779,7 @@ export function createAuthorizer<
           return undefined;
         };
         const initialGuardDecision = await checkGuards();
+        if (cancelled()) return { outcome: "indeterminate", code: "cancelled" };
         if (initialGuardDecision) return initialGuardDecision;
         let raw: unknown;
         try {

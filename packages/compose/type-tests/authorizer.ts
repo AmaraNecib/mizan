@@ -94,6 +94,14 @@ const importedCondition: ResourceCondition<Context, { id: string }> = {
   validate: (value): value is { id: string } => typeof value === "object" && value !== null && "id" in value,
   test: (_context, _resource) => ({ status: "pass" }),
 };
+// Resource-bearing public declarations cannot clear their condition.
+// @ts-expect-error resource-bearing declarations require a condition
+const resourceWithoutCondition: ActionDefinition<Context, "low", { id: string }> = { source: plan, recognitionRequirements: [] };
+// @ts-expect-error resource-bearing declarations cannot use null as an escape hatch
+const clearedResource: ActionDefinition<Context, "low", { id: string }> = { source: plan, recognitionRequirements: [], condition: null };
+const optionalResourceCondition: ResourceCondition<Context, { id: string }> | null = Math.random() ? importedCondition : null;
+// @ts-expect-error a condition that may be cleared cannot define a statically resource-bearing action
+const conditionalResourceAction: ActionDefinition<Context, "low", { id: string }> = { source: plan, recognitionRequirements: [], condition: optionalResourceCondition };
 const mismatchedCondition = {
   validate: importedCondition.validate,
   test: (_context: Context, _resource: { owner: string }) => ({ status: "pass" as const }),
