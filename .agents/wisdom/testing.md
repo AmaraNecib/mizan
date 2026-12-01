@@ -42,8 +42,8 @@ Created: 2026-12-01. Date source: capture date. Reviewed: 2026-12-01.
 
 Issue [#50](https://github.com/AmaraNecib/mizan/issues/50) cites the historical
 "10 same-pattern tests < 3 diverse tests" advice and PR #44's schedule tests.
-That older wording is visible at `409943c` in `testing.md`, but is absent from
-the rotation base `2888bbb`. It is not an active numeric test limit.
+The quotation comes from the issue report, not the reviewed version of
+`testing.md` at `2888bbb`. It is not an active numeric test limit.
 
 For each test, name the behavior or boundary it protects. Shared setup does
 not make coverage redundant. Inclusive starts, exclusive ends, overnight
