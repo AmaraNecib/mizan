@@ -39,3 +39,8 @@ jobs:
 
       - name: Build
         run: bun run build
+
+      - name: Verify packed consumers outside the workspace
+        run: |
+          bun run test:packed-runner
+          bun run verify:packed --skip-build

@@ -1,5 +1,13 @@
 # Testing Wisdom
 
+## Packed consumers must not resolve through workspace links
+
+Created: 2026-12-01. Date source: capture date. Reviewed: 2026-12-01.
+
+A build fixture can print 'packed consumer' while still importing workspace links. Pack once, install the actual local archives offline outside the repository, compare installed bytes and test every advertised export condition. Record hashes and the exact runtime/compiler versions; a package engine range is not a tested matrix.
+
+Recent workerd versions expose `process` and `Buffer` without explicit Node compatibility flags. To prove a runtime-neutral package does not need them, mask those globals before importing its module graph. Workerd's virtual module resolver also needs explicit aliases for npm-style bare imports inside package directories. Keep those aliases in the retained configuration, not edits to the packed JavaScript.
+
 ## Gallery saves need interaction characterization
 
 The historical gallery already rechecked update permission at Save. Opening an editor as Admin, switching to Support, then dispatching a retained Save click denied the mutation and kept the car unchanged. The actual defects were stale trace output, restored controls and drafts lost during refresh.

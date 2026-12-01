@@ -10,6 +10,8 @@
     "test": "bun run --filter='@mizan/*' test",
     "typecheck": "bun run --filter='@mizan/*' typecheck",
     "lint": "bun run --filter='@mizan/*' lint",
+    "verify:packed": "node tests/packed-consumers/run.mjs",
+    "test:packed-runner": "node --test tests/packed-consumers/*.test.mjs",
     "prepare": "husky"
   },
   "devDependencies": {

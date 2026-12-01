@@ -51,10 +51,11 @@ The API is intentionally conservative: no matching grant means deny, and an acti
 
 | Package | Purpose |
 | --- | --- |
-| @mizan/core | Runtime-neutral authorization evaluation and source/plan contracts |
-| @mizan/memory | In-memory reference adapter for development and testing |
+| @mizan/core | Direct evaluation, role normalization and retained legacy source/plan contracts |
+| @mizan/compose | Optional evidence acquisition, plans, guards and typed resource decisions |
+| @mizan/memory | Retained in-memory reference adapter for development and testing |
 
-The monorepo uses fixed package versions. The current packages are versioned 0.1.0 in the development branch. Additional database, cache, framework, and authentication integrations can be added as separate packages when they are useful and tested.
+The checked-in package versions are 0.1.0, not a publication claim. Core and memory retain their documented fixed-version release policy. Compose's release coordination and public migration require the owner's release decision. See [consumer compatibility](docs/consumer-compatibility.md).
 
 ## Quick start
 
@@ -67,7 +68,7 @@ The monorepo uses fixed package versions. The current packages are versioned 0.1
 Install and verify the repository from the root:
 
 ~~~bash
-bun install
+bun install --frozen-lockfile
 bun run typecheck
 bun run test
 bun run build
@@ -85,16 +86,16 @@ bun run dev
 Open the URL printed by the server, normally:
 
 ~~~text
-http://localhost:3000
+http://127.0.0.1:3000
 ~~~
 
 Serve the demo over HTTP. Do not open index.html directly with file://; the bundled ES modules require an HTTP origin.
 
-If you prefer to build and serve manually:
+To rebuild and serve manually from the demo directory, use the included loopback server. No extra server package is needed:
 
 ~~~bash
 bun run build
-bunx --bun serve .
+bun server.mjs
 ~~~
 
 ## Interactive demo
@@ -186,14 +187,17 @@ From the repository root:
 bun run typecheck
 bun run test
 bun run build
+bun run verify:packed --skip-build
 ~~~
 
-To test the browser demo, run bun run dev, then exercise the three principals and verify:
+See [consumer compatibility and release boundaries](docs/consumer-compatibility.md) for core-only and composed packed consumers, runtime proof, host responsibilities and pending owner release decisions. The legacy integration above remains supported; the new direct and composed contracts are not aliases of that API.
+
+To test the browser demo, run `bun run --filter=@mizan/interactive-decision-demo dev`, then exercise the three principals and verify:
 
 1. Admin can read, create, and update cars; when scheduling is enabled, delete access is restricted to the configured work window and denied outside it; when scheduling is disabled, car deletion is unrestricted. Policy controls remain locked regardless.
-2. Support can read and create, but delete is denied with matching-denial.
-3. Super Admin can grant Support cars.update and the decision changes without a page reload.
-4. The schedule allows access inside its window and returns outside-schedule outside it.
+2. Support can read and create, but delete is denied with `explicit-deny`.
+3. Super Admin can grant Support `cars.update` and the decision changes without a page reload.
+4. The schedule allows access inside its window and returns `no-applicable-grant` outside it.
 5. Every protected demo action is checked through the real Mizan evaluator before the demo state changes.
 
 ## Production boundary
