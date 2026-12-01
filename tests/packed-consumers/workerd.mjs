@@ -9,9 +9,13 @@ import { setTimeout as delay } from "node:timers/promises";
 export async function stopWorkerd(child, closed, waitMs = 2000) {
   const running = () => child.pid != null && child.exitCode === null && child.signalCode === null;
   let confirmed = false;
+  let signalError;
   try {
     for (const signal of ["SIGTERM", "SIGKILL"]) {
-      if (running()) child.kill(signal);
+      if (running()) {
+        try { child.kill(signal); }
+        catch (error) { signalError = error; } // Close may already be queued after an exit race.
+      }
       let timer;
       try {
         confirmed = await Promise.race([closed.then(() => true), new Promise(resolve => {
@@ -20,7 +24,7 @@ export async function stopWorkerd(child, closed, waitMs = 2000) {
       } finally { clearTimeout(timer); }
       if (confirmed) return;
     }
-    throw new Error(`workerd did not close after forced shutdown (pid ${child.pid})`);
+    throw new Error(`workerd did not close after forced shutdown (pid ${child.pid})`, { cause: signalError });
   } finally {
     if (!confirmed) {
       child.stdout.destroy();
@@ -90,6 +94,7 @@ const config :Workerd.Config = (
   let spawnError;
   child.on("error", (error) => { spawnError = error; });
   const closed = new Promise(resolve => child.once("close", resolve));
+  let verificationError;
   try {
     let response;
     const deadline = Date.now() + 15_000;
@@ -102,8 +107,15 @@ const config :Workerd.Config = (
     assert.deepEqual(await response.json(), { passed: true, nodeCompatibility: false });
     return { cloudflareWorkers: "passed in local workerd, not deployed", workerdVersion: version.stdout.trim(),
       compatibilityDate: "2026-10-12", compatibilityFlags: [], vercelEdgeAdapter: "passed Web Request/Response handler in workerd only, not Vercel" };
+  } catch (error) {
+    verificationError = error;
+    throw error;
   } finally {
     try { await stopWorkerd(child, closed); }
+    catch (error) {
+      if (verificationError) throw new AggregateError([verificationError, error], "workerd verification and shutdown failed");
+      throw error;
+    }
     finally { writeFileSync(join(cwd, "workerd.log"), output); }
   }
 }

@@ -2,6 +2,13 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { stopWorkerd } from './workerd.mjs';
 
+test('a failed signal racing with close is not proof the child is still running', async () => {
+  let attempts = 0;
+  const child = { pid: 1, exitCode: null, signalCode: null, kill() { attempts++; throw Error('already gone'); } };
+  await stopWorkerd(child, Promise.resolve(), 10);
+  assert.equal(attempts, 1);
+});
+
 for (const onSignal of ['SIGTERM', 'SIGKILL', null]) {
   test(`bounded shutdown: exit on ${onSignal ?? 'neither signal'}`, { timeout: 1500 }, async () => {
     let finish;
