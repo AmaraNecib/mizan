@@ -6,6 +6,30 @@ import { createServer } from "node:net";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 
+export async function stopWorkerd(child, closed, waitMs = 2000) {
+  const running = () => child.pid != null && child.exitCode === null && child.signalCode === null;
+  let confirmed = false;
+  try {
+    for (const signal of ["SIGTERM", "SIGKILL"]) {
+      if (running()) child.kill(signal);
+      let timer;
+      try {
+        confirmed = await Promise.race([closed.then(() => true), new Promise(resolve => {
+          timer = setTimeout(() => resolve(false), waitMs);
+        })]);
+      } finally { clearTimeout(timer); }
+      if (confirmed) return;
+    }
+    throw new Error(`workerd did not close after forced shutdown (pid ${child.pid})`);
+  } finally {
+    if (!confirmed) {
+      child.stdout.destroy();
+      child.stderr.destroy();
+      child.unref();
+    }
+  }
+}
+
 export async function testWorkerd({ cwd, mode, executable }) {
   const binary = executable ?? "workerd";
   const version = spawnSync(binary, ["--version"], { encoding: "utf8", timeout: 10_000 });
@@ -65,10 +89,7 @@ const config :Workerd.Config = (
   child.stderr.on("data", (chunk) => { output += chunk; });
   let spawnError;
   child.on("error", (error) => { spawnError = error; });
-  const exited = new Promise((resolve) => {
-    child.once("exit", resolve);
-    child.once("error", resolve);
-  });
+  const closed = new Promise(resolve => child.once("close", resolve));
   try {
     let response;
     const deadline = Date.now() + 15_000;
@@ -82,8 +103,7 @@ const config :Workerd.Config = (
     return { cloudflareWorkers: "passed in local workerd, not deployed", workerdVersion: version.stdout.trim(),
       compatibilityDate: "2026-10-12", compatibilityFlags: [], vercelEdgeAdapter: "passed Web Request/Response handler in workerd only, not Vercel" };
   } finally {
-    if (child.exitCode === null) child.kill();
-    await exited;
-    writeFileSync(join(cwd, "workerd.log"), output);
+    try { await stopWorkerd(child, closed); }
+    finally { writeFileSync(join(cwd, "workerd.log"), output); }
   }
 }
