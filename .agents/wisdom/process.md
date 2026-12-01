@@ -28,16 +28,15 @@ Created: 2026-07-19. Date source: first recorded on develop at `e15bb6c`. Review
 
 Created: 2026-07-20. Date source: first recorded on develop at `2845eaf`. Reviewed: 2026-12-01.
 
-- `bun build` (the bundler) does not resolve `workspace:*` protocol deps when run
-  from a workspace member's directory. The bundled entry points import from
-  package names that aren't resolved.
-- **Fix**: either (a) run `bun build` from the repo root with relative entry
-  paths, or (b) use the `--cwd` trick: `cd <relative-to-root> && bun build ...`
-  from the workspace member's build script. The latter keeps the build script
-  self-documenting in the member's `package.json`.
-- Also ensure `bun.lock` uses `workspace:*` (not `file:`) references for
-  workspace members — `file:` creates nested lockfile entries that break
-  frozen-lockfile CI.
+A gallery-era session worked around a Bun bundler workspace-resolution
+failure by running the bundler from the repository root. That was a specific
+build setup, not a verified limitation of every Bun version.
+
+Current core and memory build scripts use `tsc`, not that bundler workaround.
+Check the affected package's `package.json` before copying an old command.
+Keep workspace references consistent with `bun.lock` and verify with
+`bun install --frozen-lockfile`; do not replace workspace links with `file:`
+just to make one local build pass.
 
 ## Commit message format
 
