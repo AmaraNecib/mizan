@@ -1,5 +1,13 @@
 # Security Wisdom
 
+## Retain restrictions across asynchronous conditions
+
+Rerun guards after evidence acquisition and after a passing asynchronous resource condition, but never refresh an expired passing deadline. Preserve every original pass and recheck its deadline before returning allow. Retain selected evidence and each receipt's own acceptance budget, then reevaluate the complete snapshot at the latest instant. A newly active denial from another required contributor still wins.
+
+Exact actions must inspect every matching namespace route. Comparing an exact key's string length with a route length misses one-character leaves such as `files.x` under `files.*`. Require explicit restrictive declarations there too.
+
+A resource predicate and its test callback must share one inferred resource type. An erased `never` callback parameter accepts narrower callbacks and is not a public validation constraint. Keep expected-negative declaration cases for mismatched resource shapes and annotated imported definitions.
+
 ## Gregorian formatting needs an era for date-specific grants
 
 `Intl.DateTimeFormat` returns era-relative years. Without an explicit era, a BCE instant can look like CE year 0001 and match a date-specific grant. The direct evaluator accepts negative epoch milliseconds, so this is a reachable false allow.

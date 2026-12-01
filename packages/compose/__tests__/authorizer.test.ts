@@ -155,7 +155,7 @@ describe("@mizan/compose one-source authorizer", () => {
     expect(() => createAuthorizer({
       policy,
       bindContext: () => binding,
-      actions: { "files.read": { source: accept(source, requirements), recognitionRequirements: ["catalog"], guards: [] } },
+      actions: { "files.read": { source: accept(source, requirements), recognitionRequirements: ["catalog"], guards: ["invalid"] } },
     } as never)).toThrow(AuthorizationFault);
     expect(() => createAuthorizer({
       policy: { riskLevels: ["low", "low"] },

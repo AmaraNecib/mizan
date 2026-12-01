@@ -7,8 +7,11 @@ import {
   type CoreDecision,
   type Scope,
 } from "@mizan/core";
+import { readConditionOutcome, readGuardOutcome } from "./restrictive.js";
+import type { ConditionOutcome, Guard, GuardOutcome, ResourceCondition } from "./restrictive.js";
 
 export { AuthorizationFault };
+export type { ConditionOutcome, Guard, GuardOutcome, ResourceCondition };
 
 export type Awaitable<T> = T | PromiseLike<T>;
 export type Binding = {
@@ -63,30 +66,50 @@ export type EvidencePlan<Context> = {
   readonly recognitionDomains: readonly string[];
   readonly resolve: (query: SourceQuery<Context>) => Awaitable<PlanResolution>;
 };
-export type IndeterminateCode = "evidence-unavailable" | "evidence-incomplete" | "assurance-unmet" | "cancelled";
+export type IndeterminateCode = "evidence-unavailable" | "evidence-incomplete" | "assurance-unmet" | "cancelled" | "guard-unavailable" | "guard-expired" | "condition-unavailable";
 export type Decision = CoreDecision
-  | { readonly outcome: "deny"; readonly code: "unrouted-action" }
+  | { readonly outcome: "deny"; readonly code: "unrouted-action" | "guard-denied" | "condition-denied" }
   | { readonly outcome: "indeterminate"; readonly code: IndeterminateCode };
-export type ActionDefinition<Context, Risk extends string> = {
+export type ActionDefinition<Context, Risk extends string, Resource = never> = {
   readonly source: EvidencePlan<Context>;
   readonly recognitionRequirements: readonly string[];
+  readonly guards?: readonly Guard<Context>[];
+  readonly condition?: [Resource] extends [never] ? null : ResourceCondition<Context, Resource> | null;
   readonly policy?: ActionPolicy<Risk>;
 };
-export type RouteDefinition<Context, Risk extends string> = ActionDefinition<Context, Risk>;
-type ActionCalls<Actions> = keyof Actions & string;
+export type RouteDefinition<Context, Risk extends string, Resource = never> = ActionDefinition<Context, Risk, Resource>;
+type ResourceOf<Definition> = Definition extends { readonly condition?: infer Condition }
+  ? [NonNullable<Condition>] extends [never] ? never
+    : NonNullable<Condition> extends { readonly validate: (value: unknown) => value is infer Resource } ? Resource : never
+  : never;
+type CheckedAction<Context, Risk extends string, Definition> = ActionDefinition<Context, Risk, ResourceOf<Definition>>;
+type ActionCalls<Actions> = {
+  [Key in keyof Actions & string]: [ResourceOf<Actions[Key]>] extends [never]
+    ? [action: Key] : [action: Key, resource: ResourceOf<Actions[Key]>];
+}[keyof Actions & string];
 type RequestAuthorizer<Actions extends Record<string, unknown>> = {
-  readonly can: (action: ActionCalls<Actions>) => Promise<boolean>;
-  readonly decide: (action: ActionCalls<Actions>) => Promise<Decision>;
-  readonly decideDynamic: (input: { readonly action: string }) => Promise<Decision>;
+  readonly can: (...args: ActionCalls<Actions>) => Promise<boolean>;
+  readonly decide: (...args: ActionCalls<Actions>) => Promise<Decision>;
+  readonly decideDynamic: (input: { readonly action: string; readonly resource?: unknown }) => Promise<Decision>;
 };
 type Authorizer<Context, Actions extends Record<string, unknown>> = {
   readonly forContext: (context: Context, options?: { readonly signal?: CancellationSignal }) => RequestAuthorizer<Actions>;
 };
 type RiskRegistration<Levels extends readonly string[]> = { readonly riskLevels: Levels } & Omit<AuthorizationPolicy<Levels[number]>, "riskLevels">;
-type ActionConfig<Context, Risk extends string> = ActionDefinition<Context, Risk>;
+type ActionConfig<Context, Risk extends string> = {
+  readonly source: EvidencePlan<Context>;
+  readonly recognitionRequirements: readonly string[];
+  readonly guards?: readonly Guard<Context>[];
+  readonly condition?: {
+    readonly validate: (value: unknown) => value is unknown;
+    readonly test: (context: Context, resource: never) => Awaitable<ConditionOutcome>;
+  } | null;
+  readonly policy?: ActionPolicy<Risk>;
+};
 
+class ComposeContractFault extends AuthorizationFault {}
 function fault(message: string): never {
-  throw new AuthorizationFault(message);
+  throw new ComposeContractFault(message);
 }
 function isRecord(value: unknown): value is Record<string, unknown> {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
@@ -255,6 +278,14 @@ function dataStatus(value: unknown, label: string): unknown {
   if (!descriptor || !("value" in descriptor)) fault(`${label} status must be an own data property`);
   return descriptor.value;
 }
+function validateSnapshot(snapshot: AuthorizationSnapshot, query: SourceQuery<unknown>): void {
+  try {
+    evaluate({ action: query.action, snapshot, at: query.startedAt, scope: query.scope });
+  } catch (error) {
+    if (error instanceof AuthorizationFault) fault(error.message);
+    throw error;
+  }
+}
 function validatePlanResolution(value: unknown, plan: EvidencePlan<unknown>, query: SourceQuery<unknown>, budget = snapshotBudget()): PlanResolution {
   const status = dataStatus(value, "Evidence plan");
   if (!isRecord(value)) fault("Evidence plan returned a malformed result");
@@ -307,7 +338,7 @@ function validatePlanResolution(value: unknown, plan: EvidencePlan<unknown>, que
       recognitionDomains: declaredReceiptDomains,
     }, query, budget);
     if (!sameBinding(query, checked.binding)) fault("Evidence plan returned evidence for a different binding");
-    evaluate({ action: query.action, snapshot: checked.snapshot, at: query.startedAt, scope: query.scope });
+    validateSnapshot(checked.snapshot, query);
     for (const domain of checked.recognitionDomains) selectedDomains.add(domain);
     const requirements = copyAcceptance(receipt.requirements);
     receipts.push({ evidence: checked, requirements });
@@ -416,7 +447,7 @@ export function accept<Context>(source: Source<Context>, requirements: Acceptanc
       const evidence = validateCompleteOutcome(outcome, { contribution, recognitionDomains: domains }, query);
       if (!sameBinding(query, evidence.binding)) fault("Source returned evidence for a different binding");
       const receiptRequirements = copyAcceptance(acceptance);
-      evaluate({ action: query.action, snapshot: evidence.snapshot, at: query.startedAt, scope: query.scope });
+      validateSnapshot(evidence.snapshot, query);
       return { status: "complete", selected: [{ evidence, requirements: receiptRequirements }] };
     },
   };
@@ -553,13 +584,13 @@ export function all<Context>(plans: Readonly<Record<string, EvidencePlan<Context
 export function createAuthorizer<
   Context,
   const Levels extends readonly string[],
-  const Actions extends Record<string, ActionConfig<Context, Levels[number]>>,
-  const Routes extends Record<string, ActionConfig<Context, Levels[number]>> = {},
+  const Actions extends Record<string, unknown>,
+  const Routes extends Record<string, unknown> = {},
 >(config: {
   readonly policy: RiskRegistration<Levels>;
   readonly bindContext: (context: Context) => ContextBinding;
-  readonly actions: Actions;
-  readonly routes?: Routes;
+  readonly actions: Actions & { readonly [Key in keyof Actions]: CheckedAction<NoInfer<Context>, NoInfer<Levels[number]>, Actions[Key]> };
+  readonly routes?: Routes & { readonly [Key in keyof Routes]: CheckedAction<NoInfer<Context>, NoInfer<Levels[number]>, Routes[Key]> };
   readonly clock?: () => number;
 }): Authorizer<Context, Actions> {
   const root = recordCopy(config, ["policy", "bindContext", "actions", "routes", "clock"], "Authorizer configuration");
@@ -593,7 +624,7 @@ export function createAuthorizer<
 
   const validateDefinition = (key: string, value: unknown, isRoute: boolean): ActionConfig<Context, Levels[number]> => {
     if (isRoute ? !isRoutePattern(key) : !isConcreteAction(key)) fault("Action or route key is malformed");
-    const definition = recordCopy(value, ["source", "recognitionRequirements", "policy"], "Action definition");
+    const definition = recordCopy(value, ["source", "recognitionRequirements", "policy", "guards", "condition"], "Action definition");
     const sourcePlan = recordCopy(definition.source, ["contributions", "recognitionDomains", "resolve"], "Evidence plan");
     if (typeof sourcePlan.resolve !== "function") fault("Action source must be an evidence plan");
     const resolvePlan = sourcePlan.resolve as EvidencePlan<Context>["resolve"];
@@ -623,9 +654,34 @@ export function createAuthorizer<
         fault("Action policy has an unsupported unknownPermissions behavior");
       }
     }
+    let guards: readonly Guard<Context>[] | undefined;
+    if (definition.guards !== undefined) {
+      if (!Array.isArray(definition.guards) || Object.getPrototypeOf(definition.guards) !== Array.prototype) fault("Action guards must be a plain array");
+      const values: Guard<Context>[] = [];
+      for (const key of Reflect.ownKeys(definition.guards)) {
+        if (key !== "length" && (typeof key !== "string" || !/^(0|[1-9][0-9]*)$/u.test(key) || Number(key) >= definition.guards.length)) {
+          fault("Action guards contain unsupported array properties");
+        }
+      }
+      for (let index = 0; index < definition.guards.length; index += 1) {
+        const descriptor = Object.getOwnPropertyDescriptor(definition.guards, String(index));
+        if (!descriptor || !("value" in descriptor) || typeof descriptor.value !== "function") fault("Action guards must contain function data properties without holes");
+        values.push(descriptor.value as Guard<Context>);
+      }
+      guards = values;
+    }
+    let condition: ResourceCondition<Context, unknown> | null | undefined;
+    if (definition.condition === null) condition = null;
+    else if (definition.condition !== undefined) {
+      const checked = recordCopy(definition.condition, ["validate", "test"], "Resource condition");
+      if (typeof checked.validate !== "function" || typeof checked.test !== "function") fault("Resource condition needs validate and test functions");
+      condition = { validate: checked.validate as (value: unknown) => value is unknown, test: checked.test as ResourceCondition<Context, unknown>["test"] };
+    }
     const isolated = {
       source: isolatedPlan,
       recognitionRequirements: [...requirements],
+      ...(guards === undefined ? {} : { guards: [...guards] }),
+      ...(condition === undefined ? {} : { condition }),
       ...(definition.policy === undefined ? {} : { policy: cloneData(definition.policy, "Action policy") }),
     };
     return isolated as unknown as ActionConfig<Context, Levels[number]>;
@@ -634,6 +690,19 @@ export function createAuthorizer<
   for (const [key, value] of Object.entries(actions)) checkedActions.set(key, validateDefinition(key, value, false));
   const checkedRoutes = new Map<string, ActionConfig<Context, Levels[number]>>();
   for (const [key, value] of Object.entries(routes)) checkedRoutes.set(key, validateDefinition(key, value, true));
+  const representative = (pattern: string): string => pattern === "*" ? "__route_probe" : pattern.endsWith(".*") ? `${pattern.slice(0, -2)}.__route_probe` : pattern;
+  const assertNoShadow = (key: string, selected: ActionConfig<Context, Levels[number]>): void => {
+    const ancestors = [...checkedRoutes].filter(([pattern, definition]) =>
+      pattern !== key && (!isRoutePattern(key) || routeSpecificity(pattern) < routeSpecificity(key))
+      && patternMatches(isRoutePattern(key) ? representative(key) : key, pattern)
+      && (definition.guards !== undefined || (definition.condition !== undefined && definition.condition !== null)));
+    for (const [, broader] of ancestors) {
+      if (broader.guards !== undefined && selected.guards === undefined) fault("Narrower definition must explicitly declare guards to shadow a guarded route");
+      if (broader.condition !== undefined && broader.condition !== null && selected.condition === undefined) fault("Narrower definition must explicitly declare a condition to shadow a resource route");
+    }
+  };
+  for (const [key, definition] of checkedRoutes) assertNoShadow(key, definition);
+  for (const [key, definition] of checkedActions) assertNoShadow(key, definition);
   const policyProbe = {
     action: "mizan.compose.validation",
     at: 0,
@@ -662,59 +731,117 @@ export function createAuthorizer<
       }
       const boundContext = context;
       const base = copyBinding(bindContext(boundContext), "Context binding");
-      const run = async (action: string): Promise<Decision> => {
+      const run = async (action: string, resource?: unknown, hasResource = false): Promise<Decision> => {
         if (!isConcreteAction(action)) fault("Action must be a concrete key");
         const exact = checkedActions.get(action);
         const selectedRoute = exact ? undefined : [...checkedRoutes.keys()]
           .filter((pattern) => patternMatches(action, pattern))
           .sort((left, right) => routeSpecificity(right) - routeSpecificity(left))[0];
         const definition = exact ?? (selectedRoute === undefined ? undefined : checkedRoutes.get(selectedRoute));
-        if (!definition) return { outcome: "deny", code: "unrouted-action" } as Decision;
-        const now = sampleClock();
-        const query: SourceQuery<Context> = {
-          ...base,
-          action,
-          context: boundContext,
-          startedAt: now,
-          currentTime: sampleClock,
+        if (!definition) return { outcome: "deny", code: "unrouted-action" };
+        const cancelled = (): boolean => signal?.aborted === true;
+        if (cancelled()) return { outcome: "indeterminate", code: "cancelled" };
+        const condition = definition.condition as ResourceCondition<Context, unknown> | null | undefined;
+        if (condition !== undefined && condition !== null) {
+          if (!hasResource || condition.validate(resource) !== true) fault("A valid resource is required for this action");
+        } else if (hasResource) fault("This action does not accept a resource");
+        const startedAt = sampleClock();
+        const query: SourceQuery<Context> = Object.freeze({
+          ...base, scope: Object.freeze({ ...base.scope }), action, context: boundContext, startedAt, currentTime: sampleClock,
           ...(signal === undefined ? {} : { signal }),
+        });
+        if (cancelled()) return { outcome: "indeterminate", code: "cancelled" };
+        const guardDeadlines: number[] = [];
+        const checkGuards = async (): Promise<Decision | undefined> => {
+          for (const guard of definition.guards ?? []) {
+            if (cancelled()) return { outcome: "indeterminate", code: "cancelled" };
+            let rawGuard: unknown;
+            try {
+              rawGuard = await guard(query);
+            } catch (error) {
+              if (cancelled()) return { outcome: "indeterminate", code: "cancelled" };
+              throw error;
+            }
+            const checked = readGuardOutcome(rawGuard);
+            if (cancelled()) return { outcome: "indeterminate", code: "cancelled" };
+            const guardAt = sampleClock();
+            if (cancelled()) return { outcome: "indeterminate", code: "cancelled" };
+            if (guardDeadlines.some((deadline) => guardAt >= deadline)) return { outcome: "indeterminate", code: "guard-expired" };
+            if (checked.status === "pass") {
+              if (checked.validUntil !== undefined && guardAt >= checked.validUntil) return { outcome: "indeterminate", code: "guard-expired" };
+              if (checked.validUntil !== undefined) guardDeadlines.push(checked.validUntil);
+              continue;
+            }
+            if (checked.status === "deny") return { outcome: "deny", code: "guard-denied" };
+            return { outcome: "indeterminate", code: "guard-unavailable" };
+          }
+          return undefined;
         };
-        if (signal?.aborted) return { outcome: "indeterminate", code: "cancelled" };
+        const initialGuardDecision = await checkGuards();
+        if (initialGuardDecision) return initialGuardDecision;
         let raw: unknown;
         try {
           raw = await definition.source.resolve({ ...query, scope: Object.freeze({ ...query.scope }) });
         } catch (error) {
-          if (signal?.aborted) return { outcome: "indeterminate", code: "cancelled" };
+          if (cancelled() && !(error instanceof ComposeContractFault)) return { outcome: "indeterminate", code: "cancelled" };
           throw error;
         }
-        if (signal?.aborted) return { outcome: "indeterminate", code: "cancelled" };
         const result = validatePlanResolution(raw, definition.source as EvidencePlan<unknown>, query as SourceQuery<unknown>);
+        if (cancelled()) return { outcome: "indeterminate", code: "cancelled" };
+        const at = sampleClock();
+        if (cancelled()) return { outcome: "indeterminate", code: "cancelled" };
+        if (guardDeadlines.some((deadline) => at >= deadline)) return { outcome: "indeterminate", code: "guard-expired" };
+        let evaluatedAt = at;
+        if ((definition.guards?.length ?? 0) > 0) {
+          const acquiredGuardDecision = await checkGuards();
+          if (acquiredGuardDecision) return acquiredGuardDecision;
+          evaluatedAt = sampleClock();
+        }
+        if (cancelled()) return { outcome: "indeterminate", code: "cancelled" };
+        if (guardDeadlines.some((deadline) => evaluatedAt >= deadline)) return { outcome: "indeterminate", code: "guard-expired" };
         if (result.status === "miss") return { outcome: "indeterminate", code: "evidence-incomplete" };
         if (result.status === "unavailable") return { outcome: "indeterminate", code: "evidence-unavailable" };
         if (result.status === "unacceptable") return { outcome: "indeterminate", code: result.code };
-        const at = sampleClock();
-        if (result.selected.some((receipt) => !accepted(receipt.evidence, receipt.requirements, at))) {
-          return { outcome: "indeterminate", code: "assurance-unmet" };
-        }
         const facts = result.selected.flatMap((receipt) => receipt.evidence.snapshot.facts);
         const knownActions = result.selected.flatMap((receipt) => receipt.evidence.snapshot.knownActions);
         if (exact) knownActions.push(action);
-        return evaluate({
-          action,
-          snapshot: { facts, knownActions },
-          at,
-          scope: base.scope,
-          policy: policyCopy as never,
+        const snapshot = { facts, knownActions };
+        const evaluateAt = (at: number): CoreDecision => evaluate({
+          action, snapshot, at, scope: base.scope, policy: policyCopy as never,
           ...(definition.policy === undefined ? {} : { actionPolicy: definition.policy }),
         } as never);
+        const initialDecision = evaluateAt(evaluatedAt);
+        if (result.selected.some((receipt) => !accepted(receipt.evidence, receipt.requirements, evaluatedAt))) return { outcome: "indeterminate", code: "assurance-unmet" };
+        if (initialDecision.outcome !== "allow" || condition === undefined || condition === null) return initialDecision;
+        let rawCondition: unknown;
+        try {
+          rawCondition = await condition.test(boundContext, resource);
+        } catch (error) {
+          if (cancelled()) return { outcome: "indeterminate", code: "cancelled" };
+          throw error;
+        }
+        const checkedCondition = readConditionOutcome(rawCondition);
+        if (cancelled()) return { outcome: "indeterminate", code: "cancelled" };
+        if (checkedCondition.status === "deny") return { outcome: "deny", code: "condition-denied" };
+        if (checkedCondition.status === "unavailable") return { outcome: "indeterminate", code: "condition-unavailable" };
+        if (cancelled()) return { outcome: "indeterminate", code: "cancelled" };
+        if ((definition.guards?.length ?? 0) > 0) {
+          const finalGuardDecision = await checkGuards();
+          if (finalGuardDecision) return finalGuardDecision;
+        }
+        const finalAt = sampleClock();
+        if (cancelled()) return { outcome: "indeterminate", code: "cancelled" };
+        if (guardDeadlines.some((deadline) => finalAt >= deadline)) return { outcome: "indeterminate", code: "guard-expired" };
+        if (result.selected.some((receipt) => !accepted(receipt.evidence, receipt.requirements, finalAt))) return { outcome: "indeterminate", code: "assurance-unmet" };
+        return evaluateAt(finalAt);
       };
       return {
-        can: async (action: ActionCalls<Actions>) => (await run(action)).outcome === "allow",
-        decide: (action: ActionCalls<Actions>) => run(action),
-        decideDynamic: (input: { readonly action: string }) => {
-          const dynamic = recordCopy(input, ["action"], "Dynamic decision input");
+        can: async (...args: ActionCalls<Actions>) => (await run(args[0], args[1], args.length > 1)).outcome === "allow",
+        decide: (...args: ActionCalls<Actions>) => run(args[0], args[1], args.length > 1),
+        decideDynamic: (input: { readonly action: string; readonly resource?: unknown }) => {
+          const dynamic = recordCopy(input, ["action", "resource"], "Dynamic decision input");
           if (!isConcreteAction(dynamic.action)) fault("Dynamic action must be a concrete key");
-          return run(dynamic.action);
+          return run(dynamic.action, dynamic.resource, Object.prototype.hasOwnProperty.call(dynamic, "resource"));
         },
       };
     },

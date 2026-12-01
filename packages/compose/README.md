@@ -48,6 +48,39 @@ Exact action keys are inferred from `actions`, and each exact key is registered 
 
 Each authorizer compares clock samples with its own last valid sample, in actual sample order across all calls and handles. Clock state belongs to the authorizer instance created at construction, but construction itself does not sample the clock. Equal samples are valid. Invalid or decreasing samples throw `AuthorizationFault` and do not replace the last valid sample. Separate authorizer instances remain independent, even when they use the same clock function. Async completion order does not change the order in which samples are checked. The clock tracks validity and monotonicity only; it does not cache evidence.
 
+## Restrictive guards and resource decisions
+
+An action or route may declare ordered guards and a resource condition. Guards run in order before evidence acquisition, again after acquisition, and after a passing resource condition. Every passing deadline is retained, including the original one. A later pass cannot extend an earlier deadline. `pass` permits evaluation to continue but never grants an action. `deny` returns `guard-denied`; expected `unavailable` returns `guard-unavailable`. A pass with `validUntil` becomes `guard-expired` at that instant. Translate expected timeouts and outages to `unavailable` in the host callback. Other callback rejections propagate unless the request signal is aborted, in which case Mizan returns `cancelled`. Malformed fulfilled callback data remains a contract fault even if cancellation occurs during the callback.
+
+A resource condition pairs a type guard with an async test:
+
+```ts
+const ownedFile = {
+  validate: (value: unknown): value is { ownerId: string } =>
+    typeof value === "object" && value !== null && "ownerId" in value
+      && typeof value.ownerId === "string",
+  test: async (context: RequestContext, file: { ownerId: string }) =>
+    file.ownerId === context.userId ? { status: "pass" as const } : { status: "deny" as const },
+};
+
+const authorizer = createAuthorizer({
+  policy: { riskLevels: ["low", "high"] },
+  bindContext: (context: RequestContext) => ({
+    subjectId: context.userId, partitionKey: context.tenantId,
+    scope: { tenant: context.tenantId },
+  }),
+  actions: { "files.read": {
+    source: plan, recognitionRequirements: ["catalog"], condition: ownedFile,
+  } },
+});
+const request = authorizer.forContext({ userId: "u1", tenantId: "t1" });
+await request.can("files.read", { ownerId: "u1" });
+```
+
+TypeScript requires the resource on static `can` and `decide` calls. `decideDynamic({ action, resource })` uses the same selected action/route contract and validates the resource at runtime. Missing or malformed required resources throw `AuthorizationFault`; a passing condition cannot create a grant. After an async condition passes, Mizan samples the latest time, rechecks guards and each receipt's own acceptance limit, then reevaluates the full retained snapshot. A newly active denial wins. This does not make a later host write atomic.
+
+An exact action or more-specific route cannot omit a guard or resource condition declared by a matching broader route. Redeclare the requirement on the narrower definition, or use `condition: null` to state explicitly that its selected definition has no resource condition. `guards: []` is valid when the narrower definition explicitly declares no guards.
+
 ## Fallback and required contributors
 
 `accept(source, requirements)` creates a one-contribution plan. `fallback([first, second], { onUnavailable: "continue" })` tries equivalent alternatives in order. Alternatives must declare identical contribution and recognition-domain sets. A `miss` means no answer was found; a complete empty snapshot is an answer and stops fallback. An unacceptable receipt may fall through. Unavailability stops by default; only explicit `onUnavailable: "continue"` permits trying another alternative. If no answer wins, unavailable outranks assurance-unmet, which outranks evidence-incomplete. Malformed data and unexpected exceptions always propagate.
@@ -57,10 +90,6 @@ Each authorizer compares clock samples with its own last valid sample, in actual
 The authorizer validates every selected receipt against the plan declaration: all contributions exactly once, all recognition domains covered, and every binding identical to the current query. Each receipt keeps its own original binding, revision, consistency, `dataAsOf`, and `Acceptance`. Acceptance is checked when the source plan resolves and again at the final evaluation instant, so an early receipt can age out while another contributor loads. Mizan never reacquires a source during that final check.
 
 `current` is a host assertion about the source's read guarantee; a revision is diagnostic unless the host validates it. Independent current contributors do not form one aggregate database snapshot. Use a shared host transaction/snapshot protocol when cross-source consistency matters. The later authorization check and a protected write are not atomic either; the host must enforce both within its own transaction or concurrency boundary.
-
-### Future #62 seam
-
-#62 can reuse the already selected receipt set after asynchronous conditions, recheck every receipt against its own requirements, and rerun the full core evaluator at the latest instant before returning allow. It must not reacquire fallback evidence at that checkpoint. #61 does not add guards or conditions.
 
 ## Snapshot copy limits
 
@@ -93,4 +122,4 @@ Contribution declarations have the same 10,000-slot and 1,000,000-code-unit limi
 
 Run the local example with `bun run examples/composed-evidence/main.ts`. It uses the installed workspace exports without a new workspace or dependency declaration.
 
-Fallback and required contributors are supported through explicit plans. Guards, resource conditions, and their workflows remain outside this package surface until their own implementation tickets.
+Fallback and required contributors remain explicit plans. Guards and resource conditions only restrict the decision; they never replace missing required evidence.
