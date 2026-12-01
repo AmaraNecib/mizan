@@ -80,7 +80,12 @@ export class Connection {
         reject(new Error(`DevTools timed out: ${method}`));
       }, timeoutMs);
       this.pending.set(id, { accept, reject, timer, timers });
-      this.socket.send(JSON.stringify({ id, method, params }));
+      try { this.socket.send(JSON.stringify({ id, method, params })); }
+      catch (error) {
+        this.pending.delete(id);
+        timers.clearTimeout(timer);
+        reject(error);
+      }
     });
   }
 
@@ -232,17 +237,24 @@ export async function startBrowser({
           await sendDuringPageSetup(client, "Emulation.setDeviceMetricsOverride", { width: 1280, height: 1100, deviceScaleFactor: 1, mobile: false });
         const page = {
           errors: client.errors,
-          async evaluate(expression) {
-            const result = await client.send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true });
+          async evaluate(expression, { timeoutMs = DEFAULT_TIMEOUT_MS } = {}) {
+            const result = await client.send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true }, { timeoutMs, timers });
             if (result.exceptionDetails) throw new Error(JSON.stringify(result.exceptionDetails));
             return result.result.value;
           },
-          async wait(expression) {
-            for (let attempt = 0; attempt < 400; attempt++) {
-              if (await page.evaluate(expression)) return;
-              await Bun.sleep(25);
+          async wait(expression, { timeoutMs = DEFAULT_TIMEOUT_MS } = {}) {
+            const deadline = timers.now() + timeoutMs;
+            while (timers.now() < deadline) {
+              const remaining = deadline - timers.now();
+              try {
+                if (await page.evaluate(expression, { timeoutMs: remaining })) return;
+              } catch (error) {
+                if (timers.now() >= deadline) throw new Error(`Browser condition timed out: ${expression}`, { cause: error });
+                throw error;
+              }
+              await timers.sleep(Math.min(25, Math.max(0, deadline - timers.now())));
             }
-            throw new Error(`Browser condition timed out: ${expression}; ${await page.evaluate("JSON.stringify({url:location.href,body:document.body?.innerText,html:document.documentElement?.outerHTML.slice(-500)})")}; errors: ${JSON.stringify(client.errors)}`);
+            throw new Error(`Browser condition timed out: ${expression}; errors: ${JSON.stringify(client.errors)}`);
           },
           async click(selector) {
             await page.evaluate(`document.querySelector(${JSON.stringify(selector)})?.scrollIntoView({block:'center',behavior:'instant'})`);
@@ -285,8 +297,12 @@ export async function startBrowser({
             await Bun.write(path, Buffer.from(data, "base64"));
           },
           async close() {
-            client.close();
-            await browser.send("Target.disposeBrowserContext", { browserContextId });
+            const errors = [];
+            try { client.close(); } catch (error) { errors.push(error); }
+            try { await browser.send("Target.disposeBrowserContext", { browserContextId }, { timeoutMs: DEFAULT_TIMEOUT_MS, timers }); }
+            catch (error) { errors.push(error); }
+            if (errors.length === 1) throw errors[0];
+            if (errors.length > 1) throw new AggregateError(errors, "Browser page cleanup failed");
           },
         };
           return page;

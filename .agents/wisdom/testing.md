@@ -37,3 +37,9 @@ Don't stop at unit-testing the evaluator in isolation. Wire up the real adapter 
 ## Denial-overrides-grant must be tested cross-source
 
 Test that a denial from source B overrides a grant from source A, not just within the same source list. The cross-source case is the one that most easily regresses.
+
+## Control lifecycle deadlines with fake timers
+
+Short real-time sleeps made browser-driver timeout tests sensitive to a busy event loop. The driver accepts an injected clock and timers for bounded waits.
+
+**Always**: use manual timers and deferred promises to trigger timeout and cleanup stages. Assert each asynchronous cleanup finishes before its operation settles.

@@ -55,6 +55,16 @@ test("a stalled WebSocket handshake times out and closes its socket", async () =
   expect(calls).toEqual(["close"]);
 });
 
+test("a synchronous socket send failure clears its pending request and timer", async () => {
+  const timers = manualTimers();
+  const failure = new Error("socket closed");
+  const connection = new Connection();
+  connection.socket = { send: () => { throw failure; } };
+  await expect(connection.send("Browser.close", {}, { timers })).rejects.toBe(failure);
+  expect(connection.pending.size).toBe(0);
+  expect(() => timers.fireNext()).toThrow("No pending timer");
+});
+
 test("reload shares its deadline with a stalled DevTools command", async () => {
   const budgets = [];
   const timers = manualTimers();
@@ -131,6 +141,31 @@ test("startup deadline bounds a stalled DevTools port-file discovery", async () 
   expect(calls).toEqual(["server", "profile"]);
 });
 
+test("startup deadline also bounds version fetch and browser handshake", async () => {
+  for (const stalledStage of ["version fetch", "browser handshake"]) {
+    const calls = [];
+    const timers = manualTimers();
+    const startup = startBrowser({
+      executable: "fake-chromium",
+      serve: () => ({ stop: () => calls.push("server") }),
+      createProfile: () => "profile",
+      spawn: () => ({ exitCode: 0, exited: Promise.resolve(0) }),
+      readDebugPort: async () => "9222\n/devtools/browser/test",
+      fetchVersion: () => stalledStage === "version fetch"
+        ? new Promise(() => {})
+        : Promise.resolve({ webSocketDebuggerUrl: "ws://test" }),
+      connect: () => new Promise(() => {}),
+      remove: async () => calls.push("profile"),
+      startupTimeoutMs: 5,
+      timers,
+    });
+    await flushMicrotasks();
+    timers.fireNext();
+    await expect(startup).rejects.toThrow("Chromium startup timed out");
+    expect(calls).toEqual(["server", "profile"]);
+  }
+});
+
 test("startup failure after acquiring resources awaits server and profile cleanup", async () => {
   const stop = deferred();
   const removal = deferred();
@@ -196,13 +231,102 @@ test("page setup timeout disposes the context when target discovery stalls", asy
   await driver.close();
 });
 
-test("page setup failure closes the acquired client and disposes its browser context", async () => {
+test("page setup deadline bounds page WebSocket and protocol enable calls", async () => {
+  for (const stalledStage of ["page WebSocket", "Runtime.enable"]) {
+    const calls = [];
+    const timers = manualTimers();
+    const browser = {
+      async send(method) {
+        calls.push(method);
+        if (method === "Target.createBrowserContext") return { browserContextId: "context" };
+        if (method === "Target.createTarget") return { targetId: "target" };
+        return {};
+      },
+      close: () => calls.push("browser socket"),
+    };
+    const pageClient = {
+      send(method, _params, { timeoutMs, timers: clock } = {}) {
+        calls.push(method);
+        if (method === stalledStage) return new Promise((_, reject) => clock.setTimeout(() => reject(new Error("setup timed out")), timeoutMs));
+        return Promise.resolve({});
+      },
+      close: () => calls.push("page socket"),
+    };
+    const driver = await startBrowser({
+      executable: "fake-chromium",
+      serve: () => ({ stop: () => calls.push("server") }),
+      createProfile: () => "profile",
+      spawn: () => ({ exitCode: 0, exited: Promise.resolve(0) }),
+      readDebugPort: async () => "9222\n/devtools/browser/test",
+      fetchVersion: async () => ({ webSocketDebuggerUrl: "ws://browser" }),
+      fetchTargets: async () => [{ id: "target", webSocketDebuggerUrl: "ws://page" }],
+      connect: async url => url === "ws://browser" ? browser : stalledStage === "page WebSocket" ? new Promise(() => {}) : pageClient,
+      remove: async () => calls.push("profile"),
+      startupTimeoutMs: 5,
+      timers,
+    });
+    const page = driver.page();
+    await flushMicrotasks();
+    timers.fireNext();
+    await expect(page).rejects.toThrow(stalledStage === "page WebSocket" ? "Timed out connecting to Chromium page" : "setup timed out");
+    expect(calls.slice(-2)).toEqual(stalledStage === "page WebSocket"
+      ? ["Target.createTarget", "Target.disposeBrowserContext"]
+      : ["page socket", "Target.disposeBrowserContext"]);
+    await driver.close();
+  }
+});
+
+test("page wait applies one timeout to all DevTools polls", async () => {
   const calls = [];
+  const timers = manualTimers();
   const browser = {
     async send(method) {
       calls.push(method);
       if (method === "Target.createBrowserContext") return { browserContextId: "context" };
       if (method === "Target.createTarget") return { targetId: "target" };
+      return {};
+    },
+    close: () => {},
+  };
+  const client = {
+    errors: [],
+    send(method, _params, { timeoutMs, timers: clock } = {}) {
+      calls.push(method);
+      if (method === "Runtime.evaluate") return new Promise((_, reject) => clock.setTimeout(() => reject(new Error("DevTools timed out")), timeoutMs));
+      return Promise.resolve({});
+    },
+    close: () => {},
+  };
+  const driver = await startBrowser({
+    executable: "fake-chromium",
+    serve: () => ({ stop: () => {} }),
+    createProfile: () => "profile",
+    spawn: () => ({ exitCode: 0, exited: Promise.resolve(0) }),
+    readDebugPort: async () => "9222\n/devtools/browser/test",
+    fetchVersion: async () => ({ webSocketDebuggerUrl: "ws://browser" }),
+    fetchTargets: async () => [{ id: "target", webSocketDebuggerUrl: "ws://page" }],
+    connect: async url => url === "ws://browser" ? browser : client,
+    remove: async () => {},
+    startupTimeoutMs: 5,
+    timers,
+  });
+  const page = await driver.page();
+  const waiting = page.wait("false", { timeoutMs: 5 });
+  await flushMicrotasks();
+  timers.fireNext();
+  await expect(waiting).rejects.toThrow("Browser condition timed out: false");
+  await driver.close();
+});
+
+test("page setup failure closes the acquired client and disposes its browser context", async () => {
+  const calls = [];
+  const disposal = deferred();
+  const browser = {
+    async send(method) {
+      calls.push(method);
+      if (method === "Target.createBrowserContext") return { browserContextId: "context" };
+      if (method === "Target.createTarget") return { targetId: "target" };
+      if (method === "Target.disposeBrowserContext") return disposal.promise;
       return {};
     },
     close: () => calls.push("browser socket"),
@@ -224,10 +348,58 @@ test("page setup failure closes the acquired client and disposes its browser con
       close: () => calls.push("page socket"),
     }),
   });
-  await expect(driver.page()).rejects.toBe(failure);
+  let settled = false;
+  const pageSetup = driver.page().catch(error => error).finally(() => { settled = true; });
+  await flushMicrotasks();
   expect(calls).toEqual([
     "Target.createBrowserContext", "Target.createTarget", "Runtime.enable", "page socket", "Target.disposeBrowserContext",
   ]);
+  expect(settled).toBe(false);
+  disposal.resolve();
+  expect(await pageSetup).toBe(failure);
+  expect(settled).toBe(true);
+  await driver.close();
+});
+
+test("page close disposes context even when the local socket close throws", async () => {
+  const disposal = deferred();
+  const calls = [];
+  const failure = new Error("socket close failed");
+  const browser = {
+    async send(method) {
+      calls.push(method);
+      if (method === "Target.createBrowserContext") return { browserContextId: "context" };
+      if (method === "Target.createTarget") return { targetId: "target" };
+      if (method === "Target.disposeBrowserContext") return disposal.promise;
+      return {};
+    },
+    close: () => {},
+  };
+  const client = {
+    errors: [],
+    send: async () => ({}),
+    close: () => { throw failure; },
+  };
+  const driver = await startBrowser({
+    executable: "fake-chromium",
+    serve: () => ({ stop: () => {} }),
+    createProfile: () => "profile",
+    spawn: () => ({ exitCode: 0, exited: Promise.resolve(0) }),
+    readDebugPort: async () => "9222\n/devtools/browser/test",
+    fetchVersion: async () => ({ webSocketDebuggerUrl: "ws://browser" }),
+    fetchTargets: async () => [{ id: "target", webSocketDebuggerUrl: "ws://page" }],
+    connect: async url => url === "ws://browser" ? browser : client,
+    remove: async () => {},
+  });
+  const page = await driver.page();
+  let settled = false;
+  const closing = page.close().catch(error => error).finally(() => { settled = true; });
+  await flushMicrotasks();
+  expect(calls.at(-1)).toBe("Target.disposeBrowserContext");
+  expect(settled).toBe(false);
+  disposal.resolve();
+  expect(await closing).toBe(failure);
+  expect(settled).toBe(true);
   await driver.close();
 });
 
