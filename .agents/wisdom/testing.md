@@ -1,5 +1,11 @@
 # Testing Wisdom
 
+## Gallery saves need interaction characterization
+
+The historical gallery already rechecked update permission at Save. Opening an editor as Admin, switching to Support, then dispatching a retained Save click denied the mutation and kept the car unchanged. The actual defects were stale trace output, restored controls and drafts lost during refresh.
+
+**Always**: Exercise the real browser before naming a regression. Keep a passing authorization case as characterization, and use separate failing assertions for display defects. Browser tests should isolate storage, wait for stable layout before pointer input and avoid depending on optional remote fonts.
+
 ## Await all async assertions (🟡 Minor / false-positive risk)
 
 `expect(promise).rejects.toThrow(...)` returns a promise — if you don't `await` it, the test can finish before the assertion runs, producing false positives. This applies to both `.rejects` and `.resolves`.

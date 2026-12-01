@@ -4,14 +4,15 @@
   "version": "0.1.0",
   "type": "module",
   "scripts": {
-    "build": "cd ../.. && bun build examples/interactive-decision-demo/main.ts --outdir=examples/interactive-decision-demo/dist",
+    "build": "cd ../.. && bun build --conditions=bun examples/interactive-decision-demo/main.ts --outdir=examples/interactive-decision-demo/dist",
+    "test": "bun run build && bun test browser.test.mjs",
+    "lint": "tsc --noEmit -p tsconfig.json && node --check browser-driver.mjs && node --check browser.test.mjs && node --check server.mjs",
     "clean": "rm -rf dist",
     "typecheck": "tsc --noEmit -p tsconfig.json",
-    "dev": "bun run build && bunx --bun serve ."
+    "dev": "bun run build && bun server.mjs"
   },
   "dependencies": {
-    "@mizan/core": "workspace:*",
-    "@mizan/memory": "workspace:*"
+    "@mizan/core": "workspace:*"
   },
   "devDependencies": {
     "typescript": "^5.7.3"

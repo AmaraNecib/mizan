@@ -8,21 +8,16 @@
  *
  * Only Super Admin can modify the in-memory policy (checked through a
  * real Mizan "manage-policy" decision). Every protected action on the
- * cars table and every policy mutation goes through decide() first.
+ * cars table and every policy mutation goes through evaluate() first.
  *
- * State is persisted in localStorage so page refreshes don't lose data
- * as long as the server stays up.
+ * Demo state is persisted in localStorage across reloads on the same origin.
+ * The browser's principal selector and policy controls are not authentication.
  */
 
-import { createMizan } from "@mizan/core";
-import type {
-  SourceResolver,
-  ResolveContext,
-  AuthorizationFact,
-  AuthorizationResult,
-  RecurringSchedule,
-} from "@mizan/core";
-import { MemoryAdapter, useMemoryAdapter } from "@mizan/memory";
+import { evaluate } from "@mizan/core";
+import type { CoreDecision, EffectiveFact, ActivitySchedule } from "@mizan/core";
+import { expandRoles } from "@mizan/core/normalization";
+import type { RoleDefinition, RoleAssignment } from "@mizan/core/normalization";
 
 // ─── Types ─────────────────────────────────────────────────────────────────
 
@@ -88,183 +83,123 @@ function saveState(): void {
 function loadSavedState(): SavedState | null {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
-    return raw ? (JSON.parse(raw) as SavedState) : null;
+    const value: unknown = raw ? JSON.parse(raw) : null;
+    return isSavedState(value) ? value : null;
   } catch {
     return null;
   }
 }
 
-// ─── ES2022-compatible findLastIndex ────────────────────────────────────────
-// Array.prototype.findLastIndex is ES2023; this polyfill keeps target at ES2022.
 
-function polyfillFindLastIndex<T>(
-  arr: T[],
-  predicate: (item: T, index: number) => boolean,
-): number {
-  for (let i = arr.length - 1; i >= 0; i--) {
-    if (predicate(arr[i]!, i)) return i;
+function isSavedState(value: unknown): value is SavedState {
+  if (typeof value !== "object" || value === null) return false;
+  const state = value as Partial<SavedState>;
+  if (!Array.isArray(state.cars) || !state.cars.every((car: unknown) => {
+    if (typeof car !== "object" || car === null) return false;
+    const item = car as Partial<Car>;
+    return Number.isSafeInteger(item.id) && item.id! > 0 &&
+      typeof item.make === "string" && item.make.trim().length > 0 &&
+      typeof item.model === "string" && item.model.trim().length > 0;
+  })) return false;
+  const ids = state.cars.map((car) => car.id);
+  if (new Set(ids).size !== ids.length || !Number.isSafeInteger(state.nextCarId) ||
+    state.nextCarId! <= 0 || ids.some((id) => id >= state.nextCarId!)) return false;
+  if (state.principal !== "super-admin" && state.principal !== "admin" && state.principal !== "support") return false;
+  if (state.mode !== "disabled" && state.mode !== "hide") return false;
+  if (typeof state.updateGrant !== "boolean" || typeof state.deleteDeny !== "boolean" ||
+    typeof state.scheduleEnabled !== "boolean") return false;
+  for (const [number, max] of [
+    [state.scheduleStartH, 23], [state.scheduleEndH, 23],
+    [state.scheduleStartM, 59], [state.scheduleEndM, 59],
+  ] as const) {
+    if (typeof number !== "number" || !Number.isInteger(number) || number < 0 || number > max) return false;
   }
-  return -1;
+  return typeof state.clockTime === "string" && Number.isSafeInteger(Date.parse(state.clockTime));
 }
 
-// ─── Mutable policy source ─────────────────────────────────────────────────
+// Demo-owned overrides. These are complete local fixtures, not remote evidence.
+class DemoPolicy {
+  private readonly factsByPrincipal = new Map<string, EffectiveFact[]>();
 
-class MutablePolicySource implements SourceResolver {
-  private readonly factsByPrincipal = new Map<string, AuthorizationFact[]>();
-
-  addFact(principalId: string, fact: AuthorizationFact): void {
+  addFact(principalId: string, fact: EffectiveFact): void {
     const facts = this.factsByPrincipal.get(principalId) ?? [];
-    facts.push({ ...fact });
+    facts.push(fact);
     this.factsByPrincipal.set(principalId, facts);
   }
 
-  /** Remove the last fact whose permission matches (most recently added wins). */
-  removeFact(principalId: string, permission: string): boolean {
-    const facts = this.factsByPrincipal.get(principalId);
-    if (!facts || facts.length === 0) return false;
-    const idx = polyfillFindLastIndex(facts, (f) => f.permission === permission);
-    if (idx === -1) return false;
-    facts.splice(idx, 1);
-    return true;
+  removeFact(principalId: string, permission: string): void {
+    const facts = this.getFacts(principalId);
+    this.factsByPrincipal.set(principalId, facts.filter((fact) => fact.permission !== permission));
   }
 
-  /** Remove ALL facts matching a permission for a given principal. */
-  removeAllFacts(principalId: string, permission: string): void {
-    const facts = this.factsByPrincipal.get(principalId);
-    if (!facts || facts.length === 0) return;
-    this.factsByPrincipal.set(
-      principalId,
-      facts.filter((f) => f.permission !== permission),
-    );
+  hasFact(principalId: string, permission: string, effect: "grant" | "deny"): boolean {
+    return this.getFacts(principalId).some((fact) => fact.permission === permission && fact.effect === effect);
   }
 
-  hasFact(principalId: string, permission: string, effect?: "grant" | "deny"): boolean {
-    return (this.factsByPrincipal.get(principalId) ?? []).some(
-      (f) => f.permission === permission && (effect === undefined || f.effect === effect),
-    );
-  }
-
-  async resolve(context: ResolveContext): Promise<{
-    status: "facts" | "miss";
-    facts: AuthorizationFact[];
-    freshness: "fresh";
-  }> {
-    const facts = this.factsByPrincipal.get(context.principalId) ?? [];
-    if (facts.length === 0) return { status: "miss", facts: [], freshness: "fresh" };
-    return { status: "facts", facts, freshness: "fresh" };
+  getFacts(principalId: string): readonly EffectiveFact[] {
+    return this.factsByPrincipal.get(principalId) ?? [];
   }
 }
 
-// ─── Set up Mizan ──────────────────────────────────────────────────────────
-
-const mizan = createMizan();
-
-const adapter = new MemoryAdapter({
-  roles: [
-    {
-      name: "super-admin",
-      permissions: [
-        { permission: "cars.*", effect: "grant" },
-        { permission: "manage-policy", effect: "grant" },
-      ],
-    },
-    {
-      name: "admin",
-      permissions: [
-        { permission: "cars.read", effect: "grant" },
-        { permission: "cars.create", effect: "grant" },
-        { permission: "cars.update", effect: "grant" },
-      ],
-    },
-    {
-      name: "support",
-      permissions: [
-        { permission: "cars.read", effect: "grant" },
-        { permission: "cars.create", effect: "grant" },
-        { permission: "cars.delete", effect: "grant" },
-      ],
-    },
-  ],
-  assignments: [
-    { principalId: "super-admin", roleName: "super-admin" },
-    { principalId: "admin", roleName: "admin" },
-    { principalId: "support", roleName: "support" },
-  ],
-});
-
-useMemoryAdapter(mizan, adapter);
-
-// Policy source holds per-principal overrides managed through the editor.
-const policySource = new MutablePolicySource();
+const roles: readonly RoleDefinition[] = [
+  {
+    name: "super-admin",
+    permissions: [
+      { permission: "cars.*", effect: "grant" },
+      { permission: "manage-policy", effect: "grant" },
+    ],
+  },
+  {
+    name: "admin",
+    permissions: ["cars.read", "cars.create", "cars.update"].map((permission) => ({ permission, effect: "grant" })),
+  },
+  {
+    name: "support",
+    permissions: ["cars.read", "cars.create", "cars.delete"].map((permission) => ({ permission, effect: "grant" })),
+  },
+  {
+    name: "scheduled-delete",
+    permissions: [{ permission: "cars.delete", effect: "grant" }],
+  },
+];
+const knownActions = ["cars.read", "cars.create", "cars.update", "cars.delete", "manage-policy"];
+const policySource = new DemoPolicy();
 
 function applyDefaultPolicyFacts(): void {
   policySource.addFact("support", { permission: "cars.delete", effect: "deny" });
-  policySource.addFact("admin", {
-    permission: "cars.delete",
-    effect: "grant",
-    schedule: makeWeekSchedule(9, 0, 17, 0),
-  });
 }
 
 function restorePolicyFactsFromSaved(saved: SavedState): void {
-  // Wipe dynamic facts for the two principals we manage.
-  policySource.removeAllFacts("support", "cars.delete");
-  policySource.removeAllFacts("support", "cars.update");
-  policySource.removeAllFacts("admin", "cars.delete");
+  if (saved.deleteDeny) policySource.addFact("support", { permission: "cars.delete", effect: "deny" });
+  if (saved.updateGrant) policySource.addFact("support", { permission: "cars.update", effect: "grant" });
+}
 
-  if (saved.deleteDeny) {
-    policySource.addFact("support", { permission: "cars.delete", effect: "deny" });
-  }
-  if (saved.updateGrant) {
-    policySource.addFact("support", { permission: "cars.update", effect: "grant" });
-  }
-  if (saved.scheduleEnabled) {
-    policySource.addFact("admin", {
-      permission: "cars.delete",
-      effect: "grant",
-      schedule: makeWeekSchedule(
-        saved.scheduleStartH, saved.scheduleStartM,
-        saved.scheduleEndH, saved.scheduleEndM,
-      ),
-    });
-  } else {
-    policySource.addFact("admin", {
-      permission: "cars.delete",
-      effect: "grant",
+/** The demo host supplies complete facts, recognized actions and its controlled clock. */
+function evaluateFor(principal: PrincipalId, action: string): CoreDecision {
+  const assignments: RoleAssignment[] = [{ roleName: principal }];
+  if (principal === "admin") {
+    assignments.push({
+      roleName: "scheduled-delete",
+      ...(scheduleEnabled ? {
+        schedules: [makeWeekSchedule(scheduleStartH, scheduleStartM, scheduleEndH, scheduleEndM)],
+      } : {}),
     });
   }
+  const { facts } = expandRoles(roles, assignments, policySource.getFacts(principal));
+  return evaluate({ action, snapshot: { facts, knownActions }, at: clockTime.getTime() });
 }
 
-mizan.registerSource("policy", policySource);
-
-// ─── Evaluators ────────────────────────────────────────────────────────────
-
-const evaluators: Record<PrincipalId, ReturnType<typeof mizan.forPrincipal>> = {
-  "super-admin": mizan.forPrincipal("super-admin"),
-  admin: mizan.forPrincipal("admin"),
-  support: mizan.forPrincipal("support"),
-};
-
-function getEvaluator(id: PrincipalId) {
-  return evaluators[id];
+function decideAt(permission: string): CoreDecision {
+  return evaluateFor(currentPrincipal, permission);
 }
 
-/**
- * Evaluate a permission against the demo evaluation clock, not the real
- * system clock. All UI-facing authorization checks must use this helper
- * so schedule-controlled permissions (e.g., Admin cars.delete) are
- * consistently evaluated at the demo clock time everywhere — sidebar,
- * table buttons, and actual action clicks.
- */
-async function decideAt(permission: string): Promise<AuthorizationResult> {
-  return getEvaluator(currentPrincipal).decide(permission, { at: clockTime });
-}
-
-async function safeDecideAt(perm: string): Promise<AuthorizationResult> {
+// Rendering fails closed on developer errors. Mutation paths surface errors instead.
+function safeDecideAt(permission: string): CoreDecision | { outcome: "deny"; code: "contract-error" } {
   try {
-    return await decideAt(perm);
-  } catch {
-    return { decision: "deny", reason: "contract-violation" };
+    return decideAt(permission);
+  } catch (error) {
+    console.error(error);
+    return { outcome: "deny", code: "contract-error" };
   }
 }
 
@@ -410,19 +345,19 @@ async function renderPermissions(): Promise<void> {
   const results = await Promise.all(
     perms.map(async (p) => {
       try {
-        const r = await decideAt(p);
+        const r = decideAt(p);
         return { permission: p, result: r };
       } catch {
-        return { permission: p, result: { decision: "deny" as const, reason: "error" } };
+        return { permission: p, result: { outcome: "deny" as const, code: "contract-error" } };
       }
     }),
   );
 
   list.innerHTML = results
     .map(({ permission, result }) => {
-      const isAllow = result.decision === "allow";
+      const isAllow = result.outcome === "allow";
       const cls = isAllow ? "allow" : "deny";
-      const badge = isAllow ? "✓" : `✗ ${result.reason ?? ""}`;
+      const badge = isAllow ? "✓" : `✗ ${result.code ?? ""}`;
       return `<li class="perm-${cls}"><span class="perm-key">${permission}</span><span class="perm-badge ${cls}">${badge}</span></li>`;
     })
     .join("");
@@ -478,10 +413,10 @@ function updateTrace(
 
 async function attemptAction(action: CarAction, onAllowed: () => void): Promise<void> {
   try {
-    const result = await decideAt(action);
-    showDecision(currentPrincipal, action, result.decision, result.reason);
+    const result = decideAt(action);
+    showDecision(currentPrincipal, action, result.outcome, result.code);
 
-    if (result.decision === "allow") {
+    if (result.outcome === "allow") {
       onAllowed();
       showFeedback(`"${action}" → allowed`, "success");
       updateTrace(action, "allow", null, [
@@ -489,7 +424,7 @@ async function attemptAction(action: CarAction, onAllowed: () => void): Promise<
         "Grant from role or policy source matched.",
       ]);
     } else {
-      const reason = result.reason ?? "unknown";
+      const reason = result.code ?? "unknown";
       showFeedback(`"${action}" → denied (${reason})`, "error");
       updateTrace(action, "deny", reason, [
         `Principal: ${formatPrincipal(currentPrincipal)}`,
@@ -504,15 +439,15 @@ async function attemptAction(action: CarAction, onAllowed: () => void): Promise<
 
 // ─── Protected management path ─────────────────────────────────────────────
 
-async function attemptManagement(
+function attemptManagement(
   onAllowed: () => void,
   label: string = "Policy change",
-): Promise<boolean> {
+): boolean {
   try {
-    const result = await decideAt("manage-policy");
-    showDecision(currentPrincipal, "manage-policy", result.decision, result.reason);
+    const result = decideAt("manage-policy");
+    showDecision(currentPrincipal, "manage-policy", result.outcome, result.code);
 
-    if (result.decision === "allow") {
+    if (result.outcome === "allow") {
       onAllowed();
       showFeedback("Policy change applied → re-evaluated", "success");
       updateTrace("manage-policy", "allow", null, [`${label} — granted.`]);
@@ -520,7 +455,7 @@ async function attemptManagement(
       return true;
     } else {
       showFeedback("Policy management denied — only Super Admin can manage policy", "error");
-      updateTrace("manage-policy", "deny", result.reason ?? "no-grant", [`${label} — blocked.`]);
+      updateTrace("manage-policy", "deny", result.code, [`${label} — blocked.`]);
       return false;
     }
   } catch {
@@ -587,7 +522,7 @@ async function renderTable(): Promise<void> {
 
   const createResult = await safeDecideAt("cars.create");
   const createBtn = byId<HTMLButtonElement>("create-car-btn");
-  if (createResult.decision === "allow") {
+  if (createResult.outcome === "allow") {
     createBtn.removeAttribute("disabled");
   } else {
     createBtn.disabled = true;
@@ -603,24 +538,24 @@ function appendTd(tr: HTMLTableRowElement, text: string): void {
 function addActionBtn(
   container: HTMLElement,
   label: string,
-  result: AuthorizationResult,
+  result: ReturnType<typeof safeDecideAt>,
   onClick: () => void,
 ): void {
   const btn = document.createElement("button");
   btn.textContent = label;
   btn.className = "action-btn";
 
-  if (result.decision === "deny") {
+  if (result.outcome === "deny") {
     btn.classList.add("action-btn--denied");
-    btn.title = `Denied: ${result.reason ?? "unknown"}`;
+    btn.title = `Denied: ${result.code ?? "unknown"}`;
     if (presentationMode === "hide") {
       btn.hidden = true;
     } else {
       btn.disabled = true;
-      if (result.reason) {
+      if (result.code) {
         const badge = document.createElement("span");
         badge.className = "deny-reason";
-        badge.textContent = result.reason;
+        badge.textContent = result.code;
         btn.appendChild(document.createTextNode(" "));
         btn.appendChild(badge);
       }
@@ -637,6 +572,11 @@ function addActionBtn(
 // ─── Principal switching ───────────────────────────────────────────────────
 
 function syncScheduleUI(): void {
+  byId<HTMLInputElement>("toggle-schedule").checked = scheduleEnabled;
+  byId<HTMLInputElement>("schedule-start-h").value = String(scheduleStartH);
+  byId<HTMLInputElement>("schedule-start-m").value = String(scheduleStartM);
+  byId<HTMLInputElement>("schedule-end-h").value = String(scheduleEndH);
+  byId<HTMLInputElement>("schedule-end-m").value = String(scheduleEndM);
   const isSuper = currentPrincipal === "super-admin";
   byId<HTMLInputElement>("toggle-schedule").disabled = !isSuper;
   byId<HTMLInputElement>("schedule-start-h").disabled = !isSuper;
@@ -693,7 +633,7 @@ function syncPolicyUI(): void {
 function setupPolicyToggles(): void {
   byId<HTMLInputElement>("toggle-update-grant").addEventListener("change", async (e) => {
     const checked = (e.target as HTMLInputElement).checked;
-    const granted = await attemptManagement(() => {
+    const granted = attemptManagement(() => {
       if (checked) {
         policySource.addFact("support", { permission: "cars.update", effect: "grant" });
       } else {
@@ -710,7 +650,7 @@ function setupPolicyToggles(): void {
 
   byId<HTMLInputElement>("toggle-delete-deny").addEventListener("change", async (e) => {
     const checked = (e.target as HTMLInputElement).checked;
-    const granted = await attemptManagement(() => {
+    const granted = attemptManagement(() => {
       if (checked) {
         policySource.addFact("support", { permission: "cars.delete", effect: "deny" });
       } else {
@@ -728,7 +668,7 @@ function setupPolicyToggles(): void {
 
 // ─── Schedule helpers ───────────────────────────────────────────────────────
 
-function makeWeekSchedule(sh: number, sm: number, eh: number, em: number): RecurringSchedule {
+function makeWeekSchedule(sh: number, sm: number, eh: number, em: number): ActivitySchedule {
   const start = `${String(sh).padStart(2, "0")}:${String(sm).padStart(2, "0")}`;
   const end = `${String(eh).padStart(2, "0")}:${String(em).padStart(2, "0")}`;
   const times = [{ start, end }];
@@ -749,36 +689,18 @@ function updateClockDisplay(): void {
   display.textContent = clockTime.toISOString().replace("T", " ").slice(0, 16) + " UTC";
 }
 
-/**
- * Replace the schedule-controlled facts with ones matching the current controls,
- * then display the result for Admin's cars.delete.
- */
+/** Display Admin's scheduled assignment result and refresh the current principal. */
 async function evaluateSchedule(): Promise<void> {
-  policySource.removeAllFacts("admin", "cars.delete");
-
-  if (scheduleEnabled) {
-    policySource.addFact("admin", {
-      permission: "cars.delete",
-      effect: "grant",
-      schedule: makeWeekSchedule(scheduleStartH, scheduleStartM, scheduleEndH, scheduleEndM),
-    });
-  } else {
-    policySource.addFact("admin", {
-      permission: "cars.delete",
-      effect: "grant",
-    });
-  }
-
   try {
-    const result = await getEvaluator("admin").decide("cars.delete", { at: clockTime });
+    const result = evaluateFor("admin", "cars.delete");
     const el = byId("schedule-result");
-    const isAllow = result.decision === "allow";
+    const isAllow = result.outcome === "allow";
     el.innerHTML = `<div class="${isAllow ? "allow" : "deny"}">${
       isAllow
         ? scheduleEnabled
           ? "✓ cars.delete (Admin) — inside schedule"
           : "✓ cars.delete (Admin) — no restriction"
-        : `✗ cars.delete (Admin) — ${result.reason ?? "unknown"}`
+        : `✗ cars.delete (Admin) — ${result.code ?? "unknown"}`
     }</div>`;
     el.className = "schedule-result";
 
@@ -795,7 +717,7 @@ function setupScheduleControls(): void {
   const toggle = byId<HTMLInputElement>("toggle-schedule");
   toggle.addEventListener("change", async () => {
     const checked = toggle.checked;
-    const granted = await attemptManagement(() => {
+    const granted = attemptManagement(() => {
       scheduleEnabled = checked;
     }, `Toggle schedule: ${checked ? "enable" : "disable"}`);
     if (!granted) {
@@ -810,11 +732,14 @@ function setupScheduleControls(): void {
     const input = byId<HTMLInputElement>(id);
     input.addEventListener("change", async () => {
       const val = Number(input.value);
-      if (isNaN(val)) return;
+      if (!Number.isFinite(val)) {
+        syncScheduleUI();
+        return;
+      }
       const max = input.classList.contains("minute") ? 59 : 23;
-      input.value = String(Math.max(0, Math.min(max, val)));
+      input.value = String(Math.max(0, Math.min(max, Math.trunc(val))));
 
-      const granted = await attemptManagement(() => {
+      const granted = attemptManagement(() => {
         setter(Number(input.value));
       }, "Adjust schedule hours");
       if (!granted) {
@@ -837,7 +762,7 @@ function setupScheduleControls(): void {
   setupHourInput("schedule-end-m", (v) => { scheduleEndM = v; });
 
   byId("clock-inc").addEventListener("click", async () => {
-    const granted = await attemptManagement(() => {
+    const granted = attemptManagement(() => {
       clockTime = new Date(clockTime.getTime() + 3_600_000);
     }, "Advance clock");
     if (!granted) return;
@@ -847,7 +772,7 @@ function setupScheduleControls(): void {
   });
 
   byId("clock-dec").addEventListener("click", async () => {
-    const granted = await attemptManagement(() => {
+    const granted = attemptManagement(() => {
       clockTime = new Date(clockTime.getTime() - 3_600_000);
     }, "Rewind clock");
     if (!granted) return;
@@ -857,7 +782,7 @@ function setupScheduleControls(): void {
   });
 
   byId("clock-reset").addEventListener("click", async () => {
-    const granted = await attemptManagement(() => {
+    const granted = attemptManagement(() => {
       clockTime = new Date(INITIAL_CLOCK);
     }, "Reset clock");
     if (!granted) return;
@@ -870,8 +795,10 @@ function setupScheduleControls(): void {
 // ─── Inline create form ────────────────────────────────────────────────────
 
 let activeEditor: "create" | number | null = null;
+let updateDraft: Car | null = null;
 
 function closeActiveEditor(): void {
+  updateDraft = null;
   if (activeEditor === "create") {
     byId("create-form").hidden = true;
   }
@@ -885,6 +812,7 @@ function showCreateForm(): void {
   byId<HTMLInputElement>("create-make").value = "";
   byId<HTMLInputElement>("create-model").value = "";
   byId<HTMLInputElement>("create-make").focus();
+  renderTable();
 }
 
 function hideCreateForm(): void {
@@ -894,11 +822,11 @@ function hideCreateForm(): void {
 
 function setupCreateForm(): void {
   byId<HTMLButtonElement>("create-car-btn").addEventListener("click", async () => {
-    const result = await decideAt("cars.create");
-    if (result.decision === "allow") {
+    const result = decideAt("cars.create");
+    if (result.outcome === "allow") {
       showCreateForm();
     } else {
-      showDecision(currentPrincipal, "cars.create", result.decision, result.reason);
+      showDecision(currentPrincipal, "cars.create", result.outcome, result.code);
       showFeedback("cars.create denied", "error");
     }
   });
@@ -940,8 +868,14 @@ function buildUpdateEditorRow(car: Car): HTMLTableRowElement {
     return inp;
   };
 
-  const makeInput = mkInput(car.make, "Car make");
-  const modelInput = mkInput(car.model, "Car model");
+  if (updateDraft?.id !== car.id) updateDraft = { ...car };
+  const makeInput = mkInput(updateDraft.make, "Car make");
+  const modelInput = mkInput(updateDraft.model, "Car model");
+  const rememberDraft = () => {
+    updateDraft = { id: car.id, make: makeInput.value, model: modelInput.value };
+  };
+  makeInput.addEventListener("input", rememberDraft);
+  modelInput.addEventListener("input", rememberDraft);
 
   const saveBtn = document.createElement("button");
   saveBtn.className = "inline-btn inline-btn--primary";
@@ -959,21 +893,17 @@ function buildUpdateEditorRow(car: Car): HTMLTableRowElement {
         showFeedback("Make and model cannot be empty", "error");
         return;
       }
-      // Re-check authorization before mutating.
-      const result = await decideAt("cars.update");
-      if (result.decision !== "allow") {
-        showDecision(currentPrincipal, "cars.update", result.decision, result.reason);
-        showFeedback("cars.update no longer allowed", "error");
-        activeEditor = null;
-        renderTable();
-        return;
-      }
-      car.make = newMake;
-      car.model = newModel;
-      showFeedback(`Car #${car.id} updated`, "success");
-      saveState();
+      // Save uses the same current authorization, banner and trace as other actions.
+      activeEditor = null;
+      updateDraft = null;
+      await attemptAction("cars.update", () => {
+        car.make = newMake;
+        car.model = newModel;
+        saveState();
+      });
+      return;
     }
-    activeEditor = null;
+    closeActiveEditor();
     renderTable();
   };
 
@@ -1030,6 +960,9 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   });
 
+  document.querySelectorAll<HTMLButtonElement>("[data-mode]").forEach((button) => {
+    button.setAttribute("aria-checked", String(button.dataset.mode === presentationMode));
+  });
   setupCreateForm();
 
   byId<HTMLButtonElement>("reset-demo-btn").addEventListener("click", () => {
