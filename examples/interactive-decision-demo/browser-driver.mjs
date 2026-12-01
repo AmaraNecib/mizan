@@ -3,19 +3,41 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { serveGallery } from "./server.mjs";
 
+const DEFAULT_TIMEOUT_MS = 10_000;
+
+function waitFor(promise, timeoutMs) {
+  let timer;
+  return Promise.race([
+    Promise.resolve(promise).then(() => true),
+    new Promise((resolve) => { timer = setTimeout(() => resolve(false), timeoutMs); }),
+  ]).finally(() => clearTimeout(timer));
+}
+
 // Uses the browser's DevTools protocol, not a mocked DOM or authorization engine.
-class Connection {
+export class Connection {
   nextId = 0;
   pending = new Map();
   errors = [];
 
-  static async open(url) {
+  static async open(url, { timeoutMs = DEFAULT_TIMEOUT_MS, createSocket = (address) => new WebSocket(address) } = {}) {
     const connection = new Connection();
-    connection.socket = new WebSocket(url);
-    await new Promise((accept, reject) => {
-      connection.socket.onopen = accept;
-      connection.socket.onerror = reject;
-    });
+    connection.socket = createSocket(url);
+    let timer;
+    try {
+      await new Promise((accept, reject) => {
+        const fail = (error) => reject(error instanceof Error ? error : new Error("WebSocket connection failed"));
+        connection.socket.onopen = accept;
+        connection.socket.onerror = fail;
+        connection.socket.onclose = () => fail(new Error("WebSocket closed before opening"));
+        timer = setTimeout(() => reject(new Error("WebSocket connection timed out")), timeoutMs);
+      });
+    } catch (error) {
+      try { connection.socket.close(); }
+      catch (closeError) { throw new AggregateError([error, closeError], "WebSocket handshake and socket cleanup failed"); }
+      throw error;
+    } finally {
+      clearTimeout(timer);
+    }
     connection.socket.onmessage = ({ data }) => {
       const message = JSON.parse(data);
       if (message.method === "Runtime.exceptionThrown") {
@@ -70,56 +92,84 @@ async function removeProfile(directory) {
 }
 
 // A reload acknowledgement can arrive while the old document is still interactive.
-export async function reloadDocument(client) {
+export async function reloadDocument(client, { timeoutMs = DEFAULT_TIMEOUT_MS, pollIntervalMs = 25, sleep = Bun.sleep } = {}) {
   const mainFrame = async () => (await client.send("Page.getFrameTree")).frameTree.frame;
   const previous = await mainFrame();
+  if (!previous.id || !previous.loaderId) throw new Error("Reload main frame has no loader ID");
   await client.send("Page.reload", { loaderId: previous.loaderId });
-  for (let attempt = 0; attempt < 400; attempt++) {
+  const deadline = Date.now() + timeoutMs;
+  do {
     const frame = await mainFrame();
     if (frame.id === previous.id && frame.loaderId && frame.loaderId !== previous.loaderId) return;
-    await Bun.sleep(25);
-  }
+    if (Date.now() >= deadline) break;
+    await sleep(Math.min(pollIntervalMs, Math.max(0, deadline - Date.now())));
+  } while (Date.now() < deadline);
   throw new Error("Reload did not commit a new main document");
 }
 
-export async function closeBrowser(browser, child, server, directory, remove = removeProfile) {
-  try {
-    await browser.send("Browser.close");
-  } catch (error) {
-    if (child.exitCode === null) child.kill();
-    throw error;
-  } finally {
-    try { browser.close(); }
-    finally {
-      try { await child.exited; }
-      finally {
-        try { server.stop(true); }
-        finally { await remove(directory); }
-      }
+export async function closeBrowser(browser, child, server, directory, remove = removeProfile, { timeoutMs = DEFAULT_TIMEOUT_MS } = {}) {
+  const errors = [];
+  const attempt = async (cleanup) => {
+    try { await cleanup(); }
+    catch (error) { errors.push(error); }
+  };
+
+  if (browser) {
+    await attempt(() => browser.send("Browser.close"));
+    await attempt(() => browser.close());
+  }
+  if (child && child.exitCode === null) {
+    let exited = false;
+    try { exited = await waitFor(child.exited, timeoutMs); }
+    catch (error) { errors.push(error); exited = true; }
+    exited ||= child.exitCode !== null;
+    if (!exited) {
+      await attempt(() => child.kill("SIGKILL"));
+      try { exited = await waitFor(child.exited, timeoutMs); }
+      catch (error) { errors.push(error); exited = true; }
+      exited ||= child.exitCode !== null;
+      if (!exited) errors.push(new Error("Chromium did not exit after forced termination"));
     }
   }
+  if (server) await attempt(() => server.stop(true));
+  if (directory) await attempt(() => remove(directory));
+
+  if (errors.length === 1) throw errors[0];
+  if (errors.length > 1) throw new AggregateError(errors, "Browser cleanup failed");
 }
 
-export async function startBrowser() {
-  const executable = process.env.BROWSER_EXECUTABLE ?? Bun.which("google-chrome") ?? Bun.which("chromium") ?? Bun.which("chromium-browser");
+export async function startBrowser({
+  connect = (url) => Connection.open(url),
+  serve = serveGallery,
+  createProfile = () => mkdtemp(join(tmpdir(), "mizan-gallery-")),
+  spawn = (...args) => Bun.spawn(...args),
+  readDebugPort = (path) => readFile(join(path, "DevToolsActivePort"), "utf8"),
+  fetchVersion = async (port, timeoutMs) => (await fetch(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.timeout(timeoutMs) })).json(),
+  executable = process.env.BROWSER_EXECUTABLE ?? Bun.which("google-chrome") ?? Bun.which("chromium") ?? Bun.which("chromium-browser"),
+  remove = removeProfile,
+  startupTimeoutMs = DEFAULT_TIMEOUT_MS,
+  exitTimeoutMs = DEFAULT_TIMEOUT_MS,
+} = {}) {
   if (!executable) throw new Error("Set BROWSER_EXECUTABLE to an installed Chromium executable. See README.md.");
-  const server = serveGallery({ root: process.env.GALLERY_ROOT ?? import.meta.dir });
-  const directory = await mkdtemp(join(tmpdir(), "mizan-gallery-"));
-  const child = Bun.spawn([executable, "--headless", "--no-sandbox", "--disable-gpu", "--remote-debugging-port=0", `--user-data-dir=${directory}`, "about:blank"], { stdout: "ignore", stderr: "ignore" });
+  const server = serve({ root: process.env.GALLERY_ROOT ?? import.meta.dir });
+  let directory;
+  let child;
   let browser;
   try {
+    directory = await createProfile();
+    child = spawn([executable, "--headless", "--no-sandbox", "--disable-gpu", "--remote-debugging-port=0", `--user-data-dir=${directory}`, "about:blank"], { stdout: "ignore", stderr: "ignore" });
     let port;
     for (let attempt = 0; attempt < 100; attempt++) {
       try {
-        port = (await readFile(join(directory, "DevToolsActivePort"), "utf8")).split("\n")[0];
+        port = (await readDebugPort(directory)).split("\n")[0];
         if (port) break;
       } catch { /* Chromium has not written its debugging port yet. */ }
       if (child.exitCode !== null) throw new Error(`Chromium exited: ${child.exitCode}`);
       await Bun.sleep(100);
     }
     if (!port) throw new Error("Chromium did not start within 10 seconds");
-    const info = await (await fetch(`http://127.0.0.1:${port}/json/version`)).json();
-    browser = await Connection.open(info.webSocketDebuggerUrl);
+    const info = await fetchVersion(port, startupTimeoutMs);
+    browser = await connect(info.webSocketDebuggerUrl, { timeoutMs: startupTimeoutMs });
     return {
       async page() {
         const { browserContextId } = await browser.send("Target.createBrowserContext");
@@ -197,15 +247,15 @@ export async function startBrowser() {
         return page;
       },
       async close() {
-        await closeBrowser(browser, child, server, directory);
+        await closeBrowser(browser, child, server, directory, remove, { timeoutMs: exitTimeoutMs });
       },
     };
   } catch (error) {
-    browser?.close();
-    child.kill();
-    await child.exited;
-    server.stop(true);
-    await removeProfile(directory);
+    try {
+      await closeBrowser(browser, child, server, directory, remove, { timeoutMs: exitTimeoutMs });
+    } catch (cleanupError) {
+      throw new AggregateError([error, cleanupError], "Browser startup and cleanup failed");
+    }
     throw error;
   }
 }
