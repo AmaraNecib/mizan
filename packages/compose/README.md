@@ -1,6 +1,6 @@
 # @mizan/compose
 
-`@mizan/compose` acquires one bound evidence result and sends its facts to `@mizan/core`. It does not own authentication, storage, caching, or authorization decisions.
+`@mizan/compose` acquires bound evidence through host-authored source plans and sends complete facts to `@mizan/core`. It does not own authentication, storage, caching, or authorization decisions.
 
 ```ts
 import { accept, createAuthorizer, type Source } from "@mizan/compose";
@@ -48,9 +48,23 @@ Exact action keys are inferred from `actions`, and each exact key is registered 
 
 Each authorizer compares clock samples with its own last valid sample, in actual sample order across all calls and handles. Clock state belongs to the authorizer instance created at construction, but construction itself does not sample the clock. Equal samples are valid. Invalid or decreasing samples throw `AuthorizationFault` and do not replace the last valid sample. Separate authorizer instances remain independent, even when they use the same clock function. Async completion order does not change the order in which samples are checked. The clock tracks validity and monotonicity only; it does not cache evidence.
 
+## Fallback and required contributors
+
+`accept(source, requirements)` creates a one-contribution plan. `fallback([first, second], { onUnavailable: "continue" })` tries equivalent alternatives in order. Alternatives must declare identical contribution and recognition-domain sets. A `miss` means no answer was found; a complete empty snapshot is an answer and stops fallback. An unacceptable receipt may fall through. Unavailability stops by default; only explicit `onUnavailable: "continue"` permits trying another alternative. If no answer wins, unavailable outranks assurance-unmet, which outranks evidence-incomplete. Malformed data and unexpected exceptions always propagate.
+
+`all({ grants, denials })` requires disjoint nonempty contribution declarations and waits for every contributor before exposing receipts. It unions facts and known actions only after all required results are complete and accepted. Missing, unavailable, or unacceptable required evidence makes the whole result indeterminate; a grant cannot erase a failed denial-bearing contributor. Repeated plan positions resolve separately. Plans do not memoize or retry.
+
+The authorizer validates every selected receipt against the plan declaration: all contributions exactly once, all recognition domains covered, and every binding identical to the current query. Each receipt keeps its own original binding, revision, consistency, `dataAsOf`, and `Acceptance`. Acceptance is checked when the source plan resolves and again at the final evaluation instant, so an early receipt can age out while another contributor loads. Mizan never reacquires a source during that final check.
+
+`current` is a host assertion about the source's read guarantee; a revision is diagnostic unless the host validates it. Independent current contributors do not form one aggregate database snapshot. Use a shared host transaction/snapshot protocol when cross-source consistency matters. The later authorization check and a protected write are not atomic either; the host must enforce both within its own transaction or concurrency boundary.
+
+### Future #62 seam
+
+#62 can reuse the already selected receipt set after asynchronous conditions, recheck every receipt against its own requirements, and rerun the full core evaluator at the latest instant before returning allow. It must not reacquire fallback evidence at that checkpoint. #61 does not add guards or conditions.
+
 ## Snapshot copy limits
 
-Compose rejects oversized source snapshots with `AuthorizationFault`, including snapshots returned by host-authored structural plans. It never truncates facts or recognition information. These fixed limits apply independently at each source/plan validation boundary:
+Compose rejects oversized source snapshots with `AuthorizationFault`, including snapshots returned by host-authored structural plans. It never truncates facts or recognition information. These fixed limits apply at each source boundary and across the complete selected receipt set at each plan validation boundary:
 
 | Limit | Maximum |
 | --- | --- |
@@ -71,8 +85,12 @@ Context and returned scopes allow up to 10,000 own dimensions and 1,000,000 UTF-
 
 Source and structural-plan `recognitionDomains`, action/route `recognitionRequirements`, and returned evidence domains each have independent limits of 10,000 array slots and 1,000,000 combined UTF-16 code units. A single domain cannot exceed that text budget. Limits are checked before copying the affected entries. Duplicate detection and required-domain coverage use sets. Empty arrays remain valid; domains must otherwise be unique, non-empty strings in plain arrays without holes, accessors or extra properties.
 
-Returned domain cardinality must match the captured declaration before entries are inspected. Values must still match in declaration order. Compose never truncates, sorts or normalizes domains. These metadata limits do not consume or change the separate snapshot budgets above. Oversized configuration or returned domains throw `AuthorizationFault`.
+For a single contribution, returned domain cardinality and order must match the captured declaration. A multi-contribution structural plan supplies the domains for each receipt; their union must exactly cover the plan declaration, without missing or extra domains. Built-in combinators also validate each child against its own declaration. Compose never truncates or normalizes domains. These metadata limits do not consume or change the separate snapshot budgets above. Oversized configuration or returned domains throw `AuthorizationFault`.
 
 These are deterministic traversal/copy limits, not an exact heap-byte or CPU-time guarantee. Source allocation happens before validation. JavaScript key reflection allocates a key list for a record before its width can be checked; Proxy traps and host callbacks can also execute arbitrary work. Metadata outside `facts` and `knownActions` is not covered by the snapshot budgets; recognition arrays have the separate limits above. Reflection still enumerates all own keys to reject extra array properties, so arbitrary property counts and Proxy traps are not an exact resource guarantee. Hosts must keep source implementations and input construction under their own resource controls. A host whose complete action-scoped snapshot exceeds a limit must change its source coverage or use trusted direct core evaluation, not drop grants or denials to fit. Core's direct evaluator and normalization limits are unchanged.
 
-Issue 60 implements only one source. Fallback, multiple required contributors, guards, resource conditions, and their workflows are not supported; unknown configuration fields are rejected.
+Contribution declarations have the same 10,000-slot and 1,000,000-code-unit limits as recognition-domain declarations. A composed selected snapshot shares the facts, known-action, entry and text budgets across receipts; splitting evidence cannot bypass those limits.
+
+Run the local example with `bun run examples/composed-evidence/main.ts`. It uses the installed workspace exports without a new workspace or dependency declaration.
+
+Fallback and required contributors are supported through explicit plans. Guards, resource conditions, and their workflows remain outside this package surface until their own implementation tickets.
