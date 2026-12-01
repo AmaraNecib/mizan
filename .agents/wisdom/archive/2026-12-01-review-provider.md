@@ -82,4 +82,3 @@ The status check can show `SUCCESS` even when:
 2. Fetch inline comments with `--paginate` — these are the actual review
 3. Check each one against current code
 4. Never trust SUCCESS alone
-

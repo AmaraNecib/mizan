@@ -20,7 +20,7 @@ Historical provider-specific instructions and cooldown claims are in
 
 Created: 2026-07-19. Date source: first recorded on develop at `e15bb6c`. Reviewed: 2026-12-01.
 
-- `develop` is protected — direct pushes are rejected.
+- The documented workflow requires PRs into `develop`, not direct pushes.
 - To undo a merge: create a revert branch, push, open a PR, merge that PR.
 - Faster: just create a new PR with the fix rather than reverting and re-applying.
 
