@@ -1,9 +1,35 @@
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { mock, test } from "node:test";
+import childProcess from "node:child_process";
+import { syncBuiltinESMExports } from "node:module";
 import { testWorkerd } from "./workerd.mjs";
 
 test("an explicitly configured missing runtime fails instead of claiming a skip", async () => {
   await assert.rejects(testWorkerd({ cwd: process.cwd(), mode: "core", executable: "mizan-no-such-workerd-executable" }), /configured workerd unavailable/);
+});
+
+test("a discovered runtime with a failed version probe is an error, not an optional skip", async () => {
+  // Mock only the external process seam. The helper still owns the skip/fail decision.
+  const probe = mock.method(childProcess, "spawnSync", () => ({ status: 1, stdout: "", stderr: "broken runtime" }));
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(testWorkerd({ cwd: process.cwd(), mode: "core" }), /workerd unavailable/);
+  } finally {
+    probe.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
+test("a runtime probe timeout cannot downgrade to optional absence", async () => {
+  const error = Object.assign(new Error("probe timed out"), { code: "ETIMEDOUT" });
+  const probe = mock.method(childProcess, "spawnSync", () => ({ status: null, error }));
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(testWorkerd({ cwd: process.cwd(), mode: "core" }), /workerd unavailable/);
+  } finally {
+    probe.mock.restore();
+    syncBuiltinESMExports();
+  }
 });
 
 test("automatic runtime absence is recorded as untested, unless required", async () => {

@@ -20,7 +20,7 @@ function sourceFor(facts: readonly Grant[]): Source<HostContext> {
   return {
     contribution: "permissions",
     recognitionDomains: [],
-    resolve: (query: SourceQuery<HostContext>): SourceOutcome => ({
+    resolve: async (query: SourceQuery<HostContext>): Promise<SourceOutcome> => ({
       status: "complete",
       binding: { ...binding, subjectId: query.context.principalId, action: query.action },
       contribution: "permissions",
@@ -31,8 +31,8 @@ function sourceFor(facts: readonly Grant[]): Source<HostContext> {
   };
 }
 
-function authorizerFor(facts: readonly Grant[]) {
-  const source = accept(sourceFor(facts), acceptance);
+function authorizerFor(facts: readonly Grant[], sourceOverride?: Source<HostContext>) {
+  const source = accept(sourceOverride ?? sourceFor(facts), acceptance);
   return createAuthorizer({
     policy: { riskLevels: ["low"] },
     bindContext: (context: HostContext) => ({ ...binding, subjectId: context.principalId }),
@@ -116,6 +116,19 @@ export async function run(): Promise<void> {
   ]).forContext({ principalId: "principal-1" });
   const unknown = await unknownRequest.decideDynamic({ action: "records.archive" });
   assert(unknown.outcome === "deny" && unknown.code === "unknown-action", "unknown wildcard-covered key denies by default");
+
+  const sourceFault = new Error("expected host source failure");
+  const failingSource: Source<HostContext> = {
+    ...sourceFor([]),
+    resolve: async () => { throw sourceFault; },
+  };
+  let observedFault: unknown;
+  try {
+    await authorizerFor([], failingSource).forContext({ principalId: "principal-1" }).decide("records:read");
+  } catch (error) {
+    observedFault = error;
+  }
+  assert(observedFault === sourceFault, "a rejected async source preserves the exact developer error through the installed package");
 
   const middleware = requirePermission("records:read");
   assert((await middleware({ verifiedContext: null, completeFacts: [] })).status === 401, "middleware rejects a missing verified identity");

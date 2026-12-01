@@ -10,7 +10,8 @@ export async function testWorkerd({ cwd, mode, executable }) {
   const binary = executable ?? "workerd";
   const version = spawnSync(binary, ["--version"], { encoding: "utf8", timeout: 10_000 });
   if (version.status !== 0) {
-    assert(!executable && process.env.REQUIRE_WORKERD !== "1", `configured workerd unavailable: ${version.error ?? version.stderr}`);
+    const absent = version.error?.code === "ENOENT";
+    assert(absent && !executable && process.env.REQUIRE_WORKERD !== "1", `configured workerd unavailable: ${version.error ?? version.stderr}`);
     return { cloudflareWorkers: "untested: workerd not installed on PATH", vercelEdgeAdapter: "untested: no local workerd" };
   }
   const modules = [];
