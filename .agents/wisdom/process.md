@@ -1,60 +1,53 @@
 # Process Wisdom
 
-## CodeRabbit review gate
+## Review evidence is more than a status check
 
-- **Auto-review is disabled** in `.coderabbit.yaml` (`auto_review.enabled: false`) — must trigger manually with `@coderabbitai review`.
-- After pushing new commits with reviewable code (TypeScript, tests, CI config), the review is stale — must re-trigger.
-- Free tier has rate limits (35 min cooldown). After hitting the limit, sleep and retry.
-- CodeRabbit finds things the pre-push self-review misses (security lens, async assertion gaps). Do not skip it.
+Created: 2026-12-01. Date source: capture date. Reviewed: 2026-12-01.
 
-## CodeRabbit SUCCESS with no review output requires verification
+Earlier CodeRabbit sessions showed SUCCESS without a usable current-head review.
+The useful lesson is evidence verification, not a permanent provider mandate.
+For an enabled review route, inspect the full findings and inline comments,
+check their revision and resolve actionable findings. A status alone does not
+prove that review occurred. Report unavailable evidence without claiming a pass.
 
-When the CodeRabbit status check shows SUCCESS but no review summary or inline
-comments are posted, do not assume the review ran or that it was rate-limited.
-Check whether the latest reviewable commit was covered and whether the result
-was rate-limited, unavailable, or skipped incrementally.
-
-**Always**: After triggering `@coderabbitai review`, wait 2-3 minutes, then:
-1. Check PR comments for a review summary
-2. Fetch inline comments: `gh api --paginate repos/<owner>/<repo>/pulls/<num>/comments`
-3. If no valid review evidence exists, report the review as unavailable and
-   require an explicit human decision before proceeding
-
-## Pre-merge three-step gate
-
-From `docs/engineering-workflow.md`:
-
-1. **CI Status** — all checks green
-2. **CodeRabbit** — SUCCESS + no actionable comments + review covers latest commit
-3. **Agent judgment** — architecture, security, test coverage
-
-Do not merge until all three pass. Do not assume CodeRabbit auto-triggered — it didn't.
+Use current owner instructions and `docs/engineering-workflow.md` for which
+reviews are required. CodeRabbit was paused by the owner at this rotation;
+this entry does not authorize a trigger, retry or change to merge policy.
+Historical provider-specific instructions and cooldown claims are in
+[the archive](archive/2026-12-01-review-provider.md).
 
 ## Reverting a merge on a protected branch
 
-- `develop` is protected — direct pushes are rejected.
+Created: 2026-07-19. Date source: first recorded on develop at `e15bb6c`. Reviewed: 2026-12-01.
+
+- The documented workflow requires PRs into `develop`, not direct pushes.
 - To undo a merge: create a revert branch, push, open a PR, merge that PR.
 - Faster: just create a new PR with the fix rather than reverting and re-applying.
 
 ## Bun workspace dependencies and bun build
 
-- `bun build` (the bundler) does not resolve `workspace:*` protocol deps when run
-  from a workspace member's directory. The bundled entry points import from
-  package names that aren't resolved.
-- **Fix**: either (a) run `bun build` from the repo root with relative entry
-  paths, or (b) use the `--cwd` trick: `cd <relative-to-root> && bun build ...`
-  from the workspace member's build script. The latter keeps the build script
-  self-documenting in the member's `package.json`.
-- Also ensure `bun.lock` uses `workspace:*` (not `file:`) references for
-  workspace members — `file:` creates nested lockfile entries that break
-  frozen-lockfile CI.
+Created: 2026-07-20. Date source: first recorded on develop at `2845eaf`. Reviewed: 2026-12-01.
+
+A gallery-era session worked around a Bun bundler workspace-resolution
+failure by running the bundler from the repository root. That was a specific
+build setup, not a verified limitation of every Bun version.
+
+Current core and memory build scripts use `tsc`, not that bundler workaround.
+Check the affected package's `package.json` before copying an old command.
+Keep workspace references consistent with `bun.lock` and verify with
+`bun install --frozen-lockfile`; do not replace workspace links with `file:`
+just to make one local build pass.
 
 ## Commit message format
 
+Created: 2026-07-19. Date source: first recorded on develop at `e15bb6c`. Reviewed: 2026-12-01.
+
 ```text
-<issue-id>: <short description> (closes #<issue>)
+<issue-id>: <short description> (Refs #<issue>)
 ```
 
-Example: `24: first decision: trusted principal, memory facts, can, and decide (closes #24)`
-
-For non-closing commits: `Refs #<issue>`
+For a feature PR into `develop`, use `Refs #<issue>`. The old #24 closing
+example was a historical commit, not the current branch policy. Reserve
+closing keywords for a release PR into the default branch, or close the issue
+manually after verified integration. See the branch and release model in
+`docs/engineering-workflow.md`.
