@@ -4,6 +4,8 @@
 
 Rerun guards after evidence acquisition and after a passing asynchronous resource condition, but never refresh an expired passing deadline. Preserve every original pass and recheck its deadline before returning allow. Retain selected evidence and each receipt's own acceptance budget, then reevaluate the complete snapshot at the latest instant. A newly active denial from another required contributor still wins.
 
+Final guard callbacks can also outlast an earlier condition pass. On a prospective allow path, recheck the condition at most once after those guards as the last asynchronous policy callback. Check cancellation, retained deadlines, receipt acceptance and the full evaluator before starting it and after a pass. Conditions must be safe to repeat with the same resource; a stale host snapshot and independent callbacks cannot provide atomic ownership or write guarantees.
+
 Exact actions must inspect every matching namespace route. Comparing an exact key's string length with a route length misses one-character leaves such as `files.x` under `files.*`. Require explicit restrictive declarations there too.
 
 A resource predicate and its test callback must share one inferred resource type. An erased `never` callback parameter accepts narrower callbacks and is not a public validation constraint. Keep expected-negative declaration cases for mismatched resource shapes and annotated imported definitions.
