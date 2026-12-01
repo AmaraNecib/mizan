@@ -2,6 +2,8 @@
 
 ## Await all async assertions (🟡 Minor / false-positive risk)
 
+Created: 2026-07-19. Date source: first recorded on develop at `e15bb6c`. Reviewed: 2026-12-01.
+
 `expect(promise).rejects.toThrow(...)` returns a promise — if you don't `await` it, the test can finish before the assertion runs, producing false positives. This applies to both `.rejects` and `.resolves`.
 
 **Always**:
@@ -16,18 +18,42 @@ expect(auth.can("x")).rejects.toThrow(/error/i);
 
 ## Test contract violations explicitly
 
+Created: 2026-07-19. Date source: first recorded on develop at `e15bb6c`. Reviewed: 2026-12-01.
+
 When the spec says "malformed output is surfaced as a developer-facing error", test every malformation path:
 
 - Unknown status
 - Missing or non-array facts (empty array is valid — means no facts)
 - Null/undefined outcome
-- Non-array facts
 - Invalid fact entries (missing permission, unknown effect)
 
 ## Test the complete end-to-end path
 
-Don't stop at unit-testing the evaluator in isolation. Wire up the real adapter (`useMemoryAdapter`) and verify the full principal → adapter → core → decision flow. This catches integration bugs in source registration and fact collection.
+Created: 2026-07-19. Date source: first recorded on develop at `e15bb6c`. Reviewed: 2026-12-01.
+
+Don't stop at unit-testing the evaluator in isolation. For the legacy API,
+wire up `useMemoryAdapter` and verify the principal, adapter and core decision
+path. For compose, exercise its authorizer and plan path instead. Test through
+the public API that owns the contract rather than copying an old setup.
+
+## Test distinct behavior, not a fixed number of tests
+
+Created: 2026-12-01. Date source: capture date. Reviewed: 2026-12-01.
+
+Issue [#50](https://github.com/AmaraNecib/mizan/issues/50) cites the historical
+"10 same-pattern tests < 3 diverse tests" advice and PR #44's schedule tests.
+The quotation comes from the issue report, not the reviewed version of
+`testing.md` at `2888bbb`. It is not an active numeric test limit.
+
+For each test, name the behavior or boundary it protects. Shared setup does
+not make coverage redundant. Inclusive starts, exclusive ends, overnight
+windows and timezone conversion can need similar-looking cases. Remove a
+case only when another proves the same contract and removing it loses no
+behavioral coverage. Keep a short acceptance-criterion-to-case map in review
+evidence. Test count alone neither proves diversity nor proves duplication.
 
 ## Denial-overrides-grant must be tested cross-source
+
+Created: 2026-07-19. Date source: first recorded on develop at `e15bb6c`. Reviewed: 2026-12-01.
 
 Test that a denial from source B overrides a grant from source A, not just within the same source list. The cross-source case is the one that most easily regresses.

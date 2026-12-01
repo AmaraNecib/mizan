@@ -557,6 +557,19 @@ The human is accountable for the final merge decision.
 
 ---
 
+## Wisdom maintenance
+
+At task start, check the [wisdom review process](agents/wisdom-review.md).
+If a monthly rotation is due, coordinate its assignment through that process.
+Only the assigned rotation owner performs the review and edits; complete the
+rotation before opening the task's PR. The repository owner is accountable
+for unresolved policy conflicts. Capture
+lessons through `capture-wisdom`; archive superseded advice outside the active
+`.agents/wisdom/*.md` files. Wisdom does not override current owner instructions
+or this workflow.
+
+---
+
 ## Definition of Done
 
 A feature is complete when:
