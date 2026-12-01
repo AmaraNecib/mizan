@@ -13,6 +13,14 @@ function waitFor(promise, timeoutMs) {
   ]).finally(() => clearTimeout(timer));
 }
 
+function withTimeout(promise, timeoutMs, message) {
+  let timer;
+  return Promise.race([
+    Promise.resolve(promise),
+    new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(message)), timeoutMs); }),
+  ]).finally(() => clearTimeout(timer));
+}
+
 // Uses the browser's DevTools protocol, not a mocked DOM or authorization engine.
 export class Connection {
   nextId = 0;
@@ -56,13 +64,13 @@ export class Connection {
     return connection;
   }
 
-  send(method, params = {}) {
+  send(method, params = {}, { timeoutMs = DEFAULT_TIMEOUT_MS } = {}) {
     return new Promise((accept, reject) => {
       const id = ++this.nextId;
       const timer = setTimeout(() => {
         this.pending.delete(id);
         reject(new Error(`DevTools timed out: ${method}`));
-      }, 10000);
+      }, timeoutMs);
       this.pending.set(id, { accept, reject, timer });
       this.socket.send(JSON.stringify({ id, method, params }));
     });
@@ -93,11 +101,16 @@ async function removeProfile(directory) {
 
 // A reload acknowledgement can arrive while the old document is still interactive.
 export async function reloadDocument(client, { timeoutMs = DEFAULT_TIMEOUT_MS, pollIntervalMs = 25, sleep = Bun.sleep } = {}) {
-  const mainFrame = async () => (await client.send("Page.getFrameTree")).frameTree.frame;
+  const deadline = Date.now() + timeoutMs;
+  const send = (method, params = {}) => {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) throw new Error("Reload did not commit a new main document before timeout");
+    return client.send(method, params, { timeoutMs: remaining });
+  };
+  const mainFrame = async () => (await send("Page.getFrameTree")).frameTree.frame;
   const previous = await mainFrame();
   if (!previous.id || !previous.loaderId) throw new Error("Reload main frame has no loader ID");
-  await client.send("Page.reload", { loaderId: previous.loaderId });
-  const deadline = Date.now() + timeoutMs;
+  await send("Page.reload", { loaderId: previous.loaderId });
   do {
     const frame = await mainFrame();
     if (frame.id === previous.id && frame.loaderId && frame.loaderId !== previous.loaderId) return;
@@ -145,6 +158,7 @@ export async function startBrowser({
   spawn = (...args) => Bun.spawn(...args),
   readDebugPort = (path) => readFile(join(path, "DevToolsActivePort"), "utf8"),
   fetchVersion = async (port, timeoutMs) => (await fetch(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.timeout(timeoutMs) })).json(),
+  fetchTargets = async (port) => (await fetch(`http://127.0.0.1:${port}/json/list`)).json(),
   executable = process.env.BROWSER_EXECUTABLE ?? Bun.which("google-chrome") ?? Bun.which("chromium") ?? Bun.which("chromium-browser"),
   remove = removeProfile,
   startupTimeoutMs = DEFAULT_TIMEOUT_MS,
@@ -156,28 +170,37 @@ export async function startBrowser({
   let child;
   let browser;
   try {
-    directory = await createProfile();
+    const startupDeadline = Date.now() + startupTimeoutMs;
+    const remainingStartupTime = () => Math.max(0, startupDeadline - Date.now());
+    const duringStartup = (operation) => withTimeout(operation, remainingStartupTime(), "Chromium startup timed out");
+    directory = await duringStartup(createProfile());
     child = spawn([executable, "--headless", "--no-sandbox", "--disable-gpu", "--remote-debugging-port=0", `--user-data-dir=${directory}`, "about:blank"], { stdout: "ignore", stderr: "ignore" });
     let port;
-    for (let attempt = 0; attempt < 100; attempt++) {
+    for (let attempt = 0; attempt < 100 && remainingStartupTime() > 0; attempt++) {
       try {
-        port = (await readDebugPort(directory)).split("\n")[0];
+        port = (await duringStartup(readDebugPort(directory))).split("\n")[0];
         if (port) break;
-      } catch { /* Chromium has not written its debugging port yet. */ }
+      } catch (error) {
+        if (remainingStartupTime() <= 0) throw new Error("Chromium startup timed out", { cause: error });
+      }
       if (child.exitCode !== null) throw new Error(`Chromium exited: ${child.exitCode}`);
-      await Bun.sleep(100);
+      await duringStartup(Bun.sleep(Math.min(100, remainingStartupTime())));
     }
-    if (!port) throw new Error("Chromium did not start within 10 seconds");
-    const info = await fetchVersion(port, startupTimeoutMs);
-    browser = await connect(info.webSocketDebuggerUrl, { timeoutMs: startupTimeoutMs });
+    if (!port) throw new Error("Chromium did not start before the startup deadline");
+    const info = await duringStartup(fetchVersion(port, remainingStartupTime()));
+    browser = await duringStartup(connect(info.webSocketDebuggerUrl, { timeoutMs: remainingStartupTime() }));
     return {
       async page() {
-        const { browserContextId } = await browser.send("Target.createBrowserContext");
-        const { targetId } = await browser.send("Target.createTarget", { url: "about:blank", browserContextId });
-        const targets = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
-        const target = targets.find((item) => item.id === targetId);
-        const client = await Connection.open(target.webSocketDebuggerUrl);
-        await client.send("Runtime.enable");
+        let browserContextId;
+        let client;
+        try {
+          ({ browserContextId } = await browser.send("Target.createBrowserContext"));
+          const { targetId } = await browser.send("Target.createTarget", { url: "about:blank", browserContextId });
+          const targets = await fetchTargets(port);
+          const target = targets.find((item) => item.id === targetId);
+          if (!target?.webSocketDebuggerUrl) throw new Error("Chromium did not expose the new page target");
+          client = await connect(target.webSocketDebuggerUrl, { timeoutMs: startupTimeoutMs });
+          await client.send("Runtime.enable");
         await client.send("Page.enable");
         await client.send("Network.enable");
         // The gallery's optional web fonts must not make local tests depend on the internet.
@@ -244,7 +267,17 @@ export async function startBrowser({
             await browser.send("Target.disposeBrowserContext", { browserContextId });
           },
         };
-        return page;
+          return page;
+        } catch (error) {
+          const cleanupErrors = [];
+          try { client?.close(); } catch (cleanupError) { cleanupErrors.push(cleanupError); }
+          if (browserContextId) {
+            try { await browser.send("Target.disposeBrowserContext", { browserContextId }); }
+            catch (cleanupError) { cleanupErrors.push(cleanupError); }
+          }
+          if (cleanupErrors.length) throw new AggregateError([error, ...cleanupErrors], "Browser page setup and cleanup failed");
+          throw error;
+        }
       },
       async close() {
         await closeBrowser(browser, child, server, directory, remove, { timeoutMs: exitTimeoutMs });
