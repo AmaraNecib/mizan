@@ -101,6 +101,8 @@ export async function startBrowser() {
         await client.send("Network.enable");
         // The gallery's optional web fonts must not make local tests depend on the internet.
         await client.send("Network.setBlockedURLs", { urls: ["https://*"] });
+        // Screenshot capture hides scrollbars. Hide them before measuring to avoid reflow.
+        await client.send("Emulation.setScrollbarsHidden", { hidden: true });
         await client.send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 1100, deviceScaleFactor: 1, mobile: false });
         const page = {
           errors: client.errors,
