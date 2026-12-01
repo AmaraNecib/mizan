@@ -42,4 +42,12 @@ assert.deepEqual(receipts.selected[0].requirements, requirements);
 now = 111;
 assert.deepEqual(await handle(authority).decideDynamic({ action: "runtime.read" }), { outcome: "indeterminate", code: "assurance-unmet" });
 assert.equal(evaluate({ action: "runtime.read", at: now, snapshot: { knownActions: ["runtime.read"], facts: [{ permission: "runtime.read", effect: "grant" }] } }).outcome, "allow");
-console.log("evidence consumer: miss, complete-empty, required denial, unavailable, retained metadata, age and core exports passed");
+now = 100;
+const reordered = fallback([
+  accept({ contribution: "permissions", recognitionDomains: ["catalog", "roles"], resolve: () => ({ status: "miss" }) }, requirements),
+  accept({ contribution: "permissions", recognitionDomains: ["roles", "catalog"], resolve: query => ({
+    ...complete(query, "permissions", []), recognitionDomains: ["roles", "catalog"],
+  }) }, requirements),
+]);
+assert.deepEqual(await handle(reordered).decideDynamic({ action: "runtime.read" }), { outcome: "deny", code: "no-applicable-grant" });
+console.log("evidence consumer: miss, complete-empty, required denial, unavailable, retained metadata, age, reordered domains and core exports passed");

@@ -77,7 +77,7 @@ it("bounds returned text through both source and structural plan boundaries", as
   await expect(handleFor(custom).decide("read")).rejects.toBeInstanceOf(AuthorizationFault);
 });
 
-it("rejects duplicate, reordered and substituted domains without treating them as valid coverage", async () => {
+it("checks source declaration order but structural plan domain coverage as a set", async () => {
   const declared = ["catalog", "roles"];
   for (const domains of [["catalog", "catalog"], ["roles", "catalog"], ["catalog", "other"]]) {
     await expect(planFor(declared, domains).resolve(query)).rejects.toBeInstanceOf(AuthorizationFault);
@@ -85,7 +85,8 @@ it("rejects duplicate, reordered and substituted domains without treating them a
       contributions: ["permissions"], recognitionDomains: declared,
       resolve: current => ({ status: "complete", selected: [{ evidence: evidence(current, domains), requirements }] }),
     };
-    await expect(handleFor(custom).can("read")).rejects.toBeInstanceOf(AuthorizationFault);
+    if (domains[0] === "roles") await expect(handleFor(custom).can("read")).resolves.toBe(true);
+    else await expect(handleFor(custom).can("read")).rejects.toBeInstanceOf(AuthorizationFault);
   }
   expect(() => planFor(["catalog", "catalog"])).toThrow(AuthorizationFault);
   expect(() => handleFor(planFor(declared), ["catalog", "catalog"])).toThrow(AuthorizationFault);

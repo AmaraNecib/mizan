@@ -42,6 +42,10 @@ Compose review found that enumerable-only copies dropped checked policy fields, 
 
 **Always**: Copy checked own data descriptors, including non-enumerable fields. Reject accessors before reading discriminants. Give method callbacks isolated declaration copies and each receipt its own acceptance requirements. Bound recursive data validation and reject cycles with `AuthorizationFault`.
 
+## Preserve set semantics across fallback alternatives
+
+Fallback alternatives can declare identical recognition sets in different orders. Source-local declaration order remains checked by `accept`, but the selected receipt must satisfy the outer plan by set coverage. Comparing its order to the first alternative rejects a valid later answer. Keep the receipt metadata unchanged and test this through the authorizer, not only `plan.resolve`.
+
 ## Validate structural evidence before fallback can discard it
 
 An expired structural-plan receipt can contain malformed facts. If fallback checks age before validating those facts, a later valid answer hides a contract fault. Validate every selected snapshot before treating assurance failure as a recoverable alternative. Share snapshot budgets across the complete selected receipt set, so splitting facts among contributors cannot bypass a plan limit.

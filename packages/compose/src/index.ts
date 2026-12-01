@@ -298,13 +298,11 @@ function validatePlanResolution(value: unknown, plan: EvidencePlan<unknown>, que
       fault("Evidence plan returned missing, duplicate, or undeclared contribution coverage");
     }
     selectedContributions.add(evidenceRecord.contribution);
-    const declaredReceiptDomains = plan.contributions.length === 1
-      ? plan.recognitionDomains
-      : copyDomains(evidenceRecord.recognitionDomains, "Receipt recognitionDomains");
-    const returnedDomains = copyDomains(evidenceRecord.recognitionDomains, "Receipt recognitionDomains", declaredReceiptDomains.length);
-    if (plan.contributions.length === 1 && returnedDomains.some((domain, domainIndex) => domain !== declaredReceiptDomains[domainIndex])) {
-      fault("Source recognitionDomains do not match their declaration");
-    }
+    const declaredReceiptDomains = copyDomains(
+      evidenceRecord.recognitionDomains,
+      "Receipt recognitionDomains",
+      plan.contributions.length === 1 ? plan.recognitionDomains.length : undefined,
+    );
     const checked = validateCompleteOutcome(receipt.evidence, {
       contribution: evidenceRecord.contribution,
       recognitionDomains: declaredReceiptDomains,

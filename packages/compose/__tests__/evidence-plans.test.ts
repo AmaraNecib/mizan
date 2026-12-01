@@ -47,9 +47,29 @@ it("fallback distinguishes a cache miss from accepted complete-empty and stops o
   expect(events).toEqual(["cache", "primary"]);
 });
 
+it("accepts equivalent fallback domain sets in different orders without rewriting receipts", async () => {
+  const miss = accept(source("permissions", () => ({ status: "miss" }), ["catalog", "roles"]), fresh);
+  const answer = accept(source("permissions", current => complete(current, "permissions", [], ["roles", "catalog"]), ["roles", "catalog"]), fresh);
+  const plan = fallback([miss, answer]);
+  const resolved = await plan.resolve(query);
+  expect(resolved).toMatchObject({ status: "complete", selected: [{ evidence: { recognitionDomains: ["roles", "catalog"] } }] });
+  const authorizer = createAuthorizer({
+    policy: { riskLevels: ["low"] }, bindContext: () => bound,
+    actions: { "files.read": { source: plan, recognitionRequirements: ["roles", "catalog"] } }, clock: () => 100,
+  });
+  await expect(authorizer.forContext({}).decide("files.read"))
+    .resolves.toEqual({ outcome: "deny", code: "no-applicable-grant" });
+});
+
 it("fallback continues unavailable only when configured and preserves failure precedence", async () => {
   const unavailable = accept(source("permissions", () => ({ status: "unavailable", code: "offline" })), fresh);
   const miss = accept(source("permissions", () => ({ status: "miss" })), fresh);
+  let successCalls = 0;
+  const success = accept(source("permissions", current => { successCalls += 1; return complete(current, "permissions", []); }), fresh);
+  await expect(fallback([unavailable, success]).resolve(query)).resolves.toEqual({ status: "unavailable", code: "offline" });
+  expect(successCalls).toBe(0);
+  await expect(fallback([unavailable, success], { onUnavailable: "continue" }).resolve(query)).resolves.toMatchObject({ status: "complete" });
+  expect(successCalls).toBe(1);
   await expect(fallback([unavailable, miss]).resolve(query)).resolves.toEqual({ status: "unavailable", code: "offline" });
   await expect(fallback([unavailable, miss], { onUnavailable: "continue" }).resolve(query)).resolves.toEqual({ status: "unavailable", code: "offline" });
   const stale = accept(source("permissions", current => complete(current, "permissions", [], [], 0)), old);
