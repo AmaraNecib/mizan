@@ -8,8 +8,10 @@ argument-hint: "What lesson to capture or what task you're starting that might b
 
 Read the active `.agents/wisdom/*.md` files at the start of any task. Check
 [the wisdom review process](../../../docs/agents/wisdom-review.md) and its
-latest review record for the monthly due date. If due, complete a rotation
-before opening the next PR. Do not load `archive/` as current guidance.
+latest review record for the monthly due date. If due, coordinate assignment
+through that process; only the assigned rotation owner performs the review
+and edits. Complete the rotation before opening the task's PR.
+Do not load `archive/` as current guidance.
 
 Write a lesson only after checking related entries for duplicates and
 contradictions. Wisdom records experience, not authority to change policy.

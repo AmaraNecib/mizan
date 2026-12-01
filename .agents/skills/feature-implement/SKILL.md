@@ -8,8 +8,9 @@ description: "Mandatory lifecycle orchestrator for code-changing issues. Delegat
 **Start here.** This is the mandatory entry point for all feature work.
 Read `@docs/engineering-workflow.md` and active `.agents/wisdom/*.md` first.
 Load `capture-wisdom` to check the [monthly wisdom review](../../../docs/agents/wisdom-review.md)
-due date at task start. Complete a due rotation before opening the next PR;
-do not treat archived lessons as current policy.
+due date at task start. If due, coordinate assignment through that process;
+only the assigned rotation owner performs the review and edits. Complete the
+rotation before opening the task's PR. Do not treat archived lessons as current policy.
 
 ## Enforced order
 
