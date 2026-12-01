@@ -439,6 +439,26 @@ test("shutdown awaits child exit and profile cleanup before returning", async ()
   expect(calls).toEqual(["socket", "server", "profile"]);
 });
 
+test("server stop errors remain visible while profile removal is still awaited", async () => {
+  const removal = deferred();
+  const calls = [];
+  const failure = new Error("server stop failed");
+  let settled = false;
+  const closing = closeBrowser(
+    { send: async () => undefined, close: () => calls.push("socket") },
+    { exitCode: 0 },
+    { stop: () => { calls.push("server"); throw failure; } },
+    "profile",
+    async () => { calls.push("profile"); await removal.promise; },
+  ).catch(error => error).finally(() => { settled = true; });
+  await flushMicrotasks();
+  expect(calls).toEqual(["socket", "server", "profile"]);
+  expect(settled).toBe(false);
+  removal.resolve();
+  expect(await closing).toBe(failure);
+  expect(settled).toBe(true);
+});
+
 test("a failed Browser.close still terminates the child and releases resources", async () => {
   const calls = [];
   const failure = new Error("socket disconnected");
