@@ -160,7 +160,6 @@ test("shutdown removes the profile when the child exits after forced termination
   await flushMicrotasks();
   expect(calls).toEqual(["socket", "kill:SIGKILL"]);
   expect(settled).toBe(false);
-  child.exitCode = 0;
   exit.resolve(0);
   await closing;
   expect(calls).toEqual(["socket", "kill:SIGKILL", "server", "remove:profile"]);
