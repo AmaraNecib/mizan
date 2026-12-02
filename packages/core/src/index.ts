@@ -19,6 +19,20 @@ export {
   isAllowed,
   toPublic,
 } from "./direct-evaluation.js";
+export { inspectAccess } from "./access-inspection.js";
+export type {
+  AccessInspectionAdapter,
+  AccessInspectionReadResult,
+  AccessInspectionReport,
+  AccessInspectionResult,
+  InspectionAction,
+  InspectionDirectEntry,
+  InspectionRoleAssignment,
+  InspectionRoleAssignmentReport,
+  InspectionRoleDefinition,
+  InspectionScope,
+  RoleDefinitionAuthority,
+} from "./access-inspection.js";
 export type { ActivitySchedule } from "./recurring-time.js";
 export type {
   AuthorizationSnapshot,

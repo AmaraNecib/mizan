@@ -1,0 +1,312 @@
+import type { RecurringSchedule } from "./index.js";
+
+export type InspectionScope =
+  | { readonly kind: "global" }
+  | { readonly kind: "organization"; readonly id: string };
+
+export interface InspectionAction<Action extends string = string> {
+  readonly action: Action;
+  readonly scope?: InspectionScope;
+  readonly startsAt?: string;
+  readonly expiresAt?: string;
+  readonly schedule?: RecurringSchedule;
+  readonly restrictions?: Readonly<Record<string, unknown>>;
+}
+
+export interface InspectionRoleDefinition<Action extends string = string> {
+  readonly name: string;
+  readonly actions: readonly InspectionAction<Action>[];
+}
+
+export interface InspectionRoleAssignment {
+  readonly id: string;
+  readonly principalId: string;
+  readonly roleName: string;
+  readonly scope: InspectionScope;
+  readonly startsAt?: string;
+  readonly expiresAt?: string;
+  readonly schedule?: RecurringSchedule;
+  readonly restrictions?: Readonly<Record<string, unknown>>;
+}
+
+export interface InspectionDirectEntry<Action extends string = string> extends InspectionAction<Action> {
+  readonly scope: InspectionScope;
+  readonly id: string;
+  readonly principalId: string;
+  readonly effect: "grant" | "deny";
+}
+
+export interface InspectionRoleAssignmentReport<Action extends string = string> extends InspectionRoleAssignment {
+  readonly actions: readonly InspectionAction<Action>[];
+}
+
+export interface AccessInspectionReport<Action extends string = string> {
+  readonly roleAssignments: readonly InspectionRoleAssignmentReport<Action>[];
+  readonly directAllows: readonly InspectionDirectEntry<Action>[];
+  readonly directDenies: readonly InspectionDirectEntry<Action>[];
+}
+
+export type RoleDefinitionAuthority<Action extends string> =
+  | { readonly kind: "stored" }
+  | { readonly kind: "code"; readonly definitions: readonly InspectionRoleDefinition<Action>[] };
+
+export type AccessInspectionReadResult<Action extends string> =
+  | { readonly status: "unsupported" }
+  | { readonly status: "unavailable" }
+  | {
+      readonly status: "ok";
+      readonly assignments: readonly InspectionRoleAssignment[];
+      readonly directEntries: readonly InspectionDirectEntry<Action>[];
+      readonly roleDefinitions?: readonly InspectionRoleDefinition<Action>[];
+    };
+
+export interface AccessInspectionAdapter<Action extends string, OrganizationField extends string> {
+  readonly organizationField: OrganizationField;
+  readonly actionCatalog: readonly Action[];
+  readonly roleDefinitions: RoleDefinitionAuthority<Action>;
+  read(query: { readonly principalId: string } & Record<OrganizationField, string>): Promise<AccessInspectionReadResult<Action>>;
+}
+
+export type AccessInspectionResult<Action extends string> =
+  | { readonly status: "unsupported" }
+  | { readonly status: "unavailable" }
+  | { readonly status: "ok"; readonly report: AccessInspectionReport<Action> };
+
+function contractFault(message: string): never {
+  throw new Error(`Access inspection contract violation: ${message}`);
+}
+
+function dataRecord(value: unknown, allowed: readonly string[]): Record<string, unknown> | undefined {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return undefined;
+  try {
+    const prototype = Object.getPrototypeOf(value);
+    if (prototype !== Object.prototype && prototype !== null) return undefined;
+    const copy: Record<string, unknown> = Object.create(null);
+    for (const key of Reflect.ownKeys(value)) {
+      if (typeof key !== "string" || !allowed.includes(key)) return undefined;
+      const descriptor = Object.getOwnPropertyDescriptor(value, key);
+      if (!descriptor || !("value" in descriptor) || !descriptor.enumerable) return undefined;
+      copy[key] = descriptor.value;
+    }
+    return copy;
+  } catch {
+    return undefined;
+  }
+}
+
+function dataArray(value: unknown): unknown[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  try {
+    const lengthDescriptor = Object.getOwnPropertyDescriptor(value, "length");
+    const length = lengthDescriptor?.value;
+    if (!Number.isSafeInteger(length) || length < 0) return undefined;
+    const result: unknown[] = [];
+    for (const key of Reflect.ownKeys(value)) {
+      if (key === "length") continue;
+      if (typeof key !== "string" || !/^(0|[1-9]\d*)$/.test(key) || Number(key) >= length) return undefined;
+      const descriptor = Object.getOwnPropertyDescriptor(value, key);
+      if (!descriptor || !("value" in descriptor) || !descriptor.enumerable) return undefined;
+    }
+    for (let index = 0; index < length; index += 1) {
+      const descriptor = Object.getOwnPropertyDescriptor(value, String(index));
+      if (!descriptor || !("value" in descriptor) || !descriptor.enumerable) return undefined;
+      result.push(descriptor.value);
+    }
+    return result;
+  } catch {
+    return undefined;
+  }
+}
+
+function validScope(scope: unknown): scope is InspectionScope {
+  const value = dataRecord(scope, ["kind", "id"]);
+  if (!value) return false;
+  if (value.kind === "global") return Object.hasOwn(value, "kind") && !Object.hasOwn(value, "id");
+  return value.kind === "organization" && typeof value.id === "string" && value.id.length > 0;
+}
+
+function applicable(scope: InspectionScope, organizationId: string): boolean {
+  return scope.kind === "global" || scope.id === organizationId;
+}
+
+function validCalendarDate(value: unknown): value is string {
+  if (typeof value !== "string") return false;
+  const parts = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
+  if (!parts) return false;
+  const year = Number(parts[1]);
+  const month = Number(parts[2]);
+  const day = Number(parts[3]);
+  const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+  const monthDays = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+  return month >= 1 && month <= 12 && day >= 1 && day <= (monthDays[month - 1] ?? 0);
+}
+
+function validTimestamp(value: unknown): value is string {
+  if (typeof value !== "string") return false;
+  const parts = /^(\d{4})-(\d{2})-(\d{2})(?:T(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?)?$/.exec(value);
+  if (!parts) return false;
+  if (!validCalendarDate(`${parts[1]}-${parts[2]}-${parts[3]}`)) return false;
+  if (parts[4] !== undefined) {
+    const hour = Number(parts[4]);
+    const minute = Number(parts[5]);
+    const second = Number(parts[6]);
+    if (hour > 23 || minute > 59 || second > 59) return false;
+    const offset = /[+-](\d{2}):(\d{2})$/.exec(value);
+    if (offset && (Number(offset[1]) > 23 || Number(offset[2]) > 59)) return false;
+  }
+  return true;
+}
+
+function validSchedule(value: unknown): value is RecurringSchedule {
+  const schedule = dataRecord(value, ["timezone", "weeks", "dates"]);
+  if (!schedule || typeof schedule.timezone !== "string" || schedule.timezone.length === 0 || /^(?:[+-]\d|(?:Etc\/)?(?:GMT|Greenwich))/i.test(schedule.timezone)) return false;
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: schedule.timezone });
+  } catch {
+    return false;
+  }
+  const validTimes = (value: unknown): boolean => {
+    const times = dataArray(value);
+    return times !== undefined && times.every((range) => {
+      const item = dataRecord(range, ["start", "end"]);
+      const validTime = (time: unknown) => typeof time === "string" && /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(time);
+      return item !== undefined && validTime(item.start) && validTime(item.end);
+    });
+  };
+  const days = new Set(["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]);
+  const weeks = schedule.weeks === undefined ? undefined : dataArray(schedule.weeks);
+  const dates = schedule.dates === undefined ? undefined : dataArray(schedule.dates);
+  if ((schedule.weeks !== undefined && weeks === undefined) || (schedule.dates !== undefined && dates === undefined)) return false;
+  const validWeeks = weeks === undefined || weeks.every((week) => {
+    const item = dataRecord(week, ["day", "times"]);
+    return item !== undefined && typeof item.day === "string" && days.has(item.day) && validTimes(item.times);
+  });
+  const validDates = dates === undefined || dates.every((date) => {
+    const item = dataRecord(date, ["date", "times"]);
+    return item !== undefined && validCalendarDate(item.date) && validTimes(item.times);
+  });
+  return validWeeks && validDates && (weeks !== undefined || dates !== undefined);
+}
+
+function validateActionFields<Action extends string>(value: unknown): value is InspectionAction<Action> {
+  const action = dataRecord(value, ["id", "principalId", "action", "effect", "scope", "startsAt", "expiresAt", "schedule", "restrictions"]);
+  return action !== undefined && typeof action.action === "string" && action.action.length > 0 &&
+    (action.scope === undefined || validScope(action.scope)) &&
+    (action.startsAt === undefined || validTimestamp(action.startsAt)) &&
+    (action.expiresAt === undefined || validTimestamp(action.expiresAt)) &&
+    (action.schedule === undefined || validSchedule(action.schedule)) &&
+    (action.restrictions === undefined || (action.restrictions !== null && typeof action.restrictions === "object" && !Array.isArray(action.restrictions)));
+}
+
+function validateAction<Action extends string>(value: unknown): value is InspectionAction<Action> {
+  return dataRecord(value, ["action", "scope", "startsAt", "expiresAt", "schedule", "restrictions"]) !== undefined && validateActionFields<Action>(value);
+}
+
+function validateDefinition<Action extends string>(value: unknown): value is InspectionRoleDefinition<Action> {
+  const role = dataRecord(value, ["name", "actions"]);
+  if (!role || typeof role.name !== "string" || role.name.length === 0) return false;
+  const actions = dataArray(role.actions);
+  return actions !== undefined && actions.every(validateAction<Action>);
+}
+
+function validateAssignment(value: unknown): value is InspectionRoleAssignment {
+  const assignment = dataRecord(value, ["id", "principalId", "roleName", "scope", "startsAt", "expiresAt", "schedule", "restrictions"]);
+  return assignment !== undefined && typeof assignment.id === "string" && assignment.id.length > 0 &&
+    typeof assignment.principalId === "string" && typeof assignment.roleName === "string" && assignment.roleName.length > 0 &&
+    validScope(assignment.scope) && (assignment.startsAt === undefined || validTimestamp(assignment.startsAt)) &&
+    (assignment.expiresAt === undefined || validTimestamp(assignment.expiresAt)) &&
+    (assignment.schedule === undefined || validSchedule(assignment.schedule)) &&
+    (assignment.restrictions === undefined || (assignment.restrictions !== null && typeof assignment.restrictions === "object" && !Array.isArray(assignment.restrictions)));
+}
+
+function validateEntry<Action extends string>(value: unknown): value is InspectionDirectEntry<Action> {
+  const entry = dataRecord(value, ["id", "principalId", "action", "effect", "scope", "startsAt", "expiresAt", "schedule", "restrictions"]);
+  return entry !== undefined && validateActionFields<Action>(value) && typeof entry.id === "string" && entry.id.length > 0 &&
+    typeof entry.principalId === "string" && (entry.effect === "grant" || entry.effect === "deny") && validScope(entry.scope);
+}
+
+/** Read one principal's access records for one required organization. */
+export async function inspectAccess<Action extends string, OrganizationField extends string>(
+  adapter: AccessInspectionAdapter<Action, OrganizationField>,
+  query: { readonly principalId: string } & Record<OrganizationField, string>,
+): Promise<AccessInspectionResult<Action>> {
+  if (!adapter || typeof adapter.read !== "function" || typeof adapter.organizationField !== "string" || adapter.organizationField === "principalId" ||
+    !query || typeof query.principalId !== "string" || query.principalId.length === 0 ||
+    typeof query[adapter.organizationField] !== "string" || query[adapter.organizationField].length === 0) {
+    contractFault("adapter organization field must differ from principalId, and required principal/organization query values must be valid");
+  }
+
+  const roleAuthority = dataRecord(adapter.roleDefinitions, ["kind", "definitions"]);
+  const actionCatalog = dataArray(adapter.actionCatalog);
+  if (!roleAuthority || (roleAuthority.kind !== "stored" && roleAuthority.kind !== "code") ||
+    (roleAuthority.kind === "stored" && Object.hasOwn(roleAuthority, "definitions")) ||
+    !actionCatalog || !actionCatalog.every((action): action is string => typeof action === "string" && action.length > 0) ||
+    new Set(actionCatalog).size !== actionCatalog.length) {
+    contractFault("adapter role authority or action catalog is invalid");
+  }
+
+  const result: unknown = await adapter.read(query);
+  const read = dataRecord(result, ["status", "assignments", "directEntries", "roleDefinitions"]);
+  if (!read || (read.status !== "ok" && read.status !== "unsupported" && read.status !== "unavailable")) {
+    contractFault("adapter returned an invalid result status or data properties");
+  }
+  if (read.status !== "ok") {
+    if (Object.keys(read).length !== 1) contractFault("non-ok adapter results must not include data payloads");
+    return Object.freeze({ status: read.status });
+  }
+
+  const assignmentRows = dataArray(read.assignments);
+  const directEntries = dataArray(read.directEntries);
+  if (!assignmentRows || !assignmentRows.every(validateAssignment) || !directEntries || !directEntries.every(validateEntry<Action>)) {
+    contractFault("adapter must return complete, valid assignment and direct-entry arrays");
+  }
+  const definitionsRaw = roleAuthority.kind === "stored" ? read.roleDefinitions : roleAuthority.definitions;
+  const definitions = dataArray(definitionsRaw);
+  if (!definitions || !definitions.every(validateDefinition<Action>)) {
+    contractFault("the configured role-definition authority did not return valid definitions");
+  }
+  const actions = new Set<string>(actionCatalog);
+  const definitionByName = new Map<string, InspectionRoleDefinition<Action>>();
+  for (const definition of definitions) {
+    if (definitionByName.has(definition.name)) contractFault(`duplicate role definition ${definition.name}`);
+    for (const action of definition.actions) {
+      if (!actions.has(action.action)) contractFault(`unknown action ${action.action} in role definition ${definition.name}`);
+    }
+    definitionByName.set(definition.name, definition);
+  }
+
+  const organizationId = query[adapter.organizationField];
+  const assignments: InspectionRoleAssignmentReport<Action>[] = [];
+  const seenAssignmentIds = new Set<string>();
+  for (const assignment of assignmentRows) {
+    if (assignment.principalId !== query.principalId) contractFault("adapter returned an assignment for another principal");
+    if (seenAssignmentIds.has(assignment.id)) contractFault(`duplicate assignment identity ${assignment.id}`);
+    seenAssignmentIds.add(assignment.id);
+    if (!applicable(assignment.scope, organizationId)) continue;
+    const definition = definitionByName.get(assignment.roleName);
+    if (!definition) contractFault(`missing role definition for ${assignment.roleName}`);
+    const actions = definition.actions.filter((action) => {
+      const scope = action.scope;
+      return scope === undefined || applicable(scope, organizationId);
+    });
+    assignments.push(Object.freeze({ ...assignment, actions: Object.freeze([...actions]) }));
+  }
+
+  const directAllows: InspectionDirectEntry<Action>[] = [];
+  const directDenies: InspectionDirectEntry<Action>[] = [];
+  const seenEntryIds = new Set<string>();
+  for (const entry of directEntries) {
+    if (entry.principalId !== query.principalId) contractFault("adapter returned a direct entry for another principal");
+    if (seenEntryIds.has(entry.id)) contractFault(`duplicate direct-entry identity ${entry.id}`);
+    if (!actions.has(entry.action)) contractFault(`unknown direct action ${entry.action}`);
+    seenEntryIds.add(entry.id);
+    if (!applicable(entry.scope, organizationId)) continue;
+    (entry.effect === "grant" ? directAllows : directDenies).push(Object.freeze({ ...entry }));
+  }
+
+  return Object.freeze({ status: "ok", report: Object.freeze({
+    roleAssignments: Object.freeze(assignments),
+    directAllows: Object.freeze(directAllows),
+    directDenies: Object.freeze(directDenies),
+  }) });
+}

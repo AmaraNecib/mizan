@@ -1,0 +1,210 @@
+import { describe, expect, it } from "bun:test";
+import { inspectAccess, type AccessInspectionAdapter } from "../src/access-inspection.js";
+
+const definitions = [{ name: "finance", actions: [
+  { action: "invoice:approve", scope: { kind: "organization" as const, id: "acme" }, startsAt: "2025-01-01T00:00:00.000Z", expiresAt: "2026-01-01T00:00:00.000Z", restrictions: { resource: "invoice" } },
+  { action: "invoice:delete", scope: { kind: "organization" as const, id: "beta" } },
+] }] as const;
+
+function adapter(overrides: Partial<AccessInspectionAdapter<"invoice:approve" | "invoice:read", "orgId">> = {}) {
+  return {
+    organizationField: "orgId",
+    actionCatalog: ["invoice:approve", "invoice:read", "invoice:delete"],
+    roleDefinitions: { kind: "stored" },
+    async read() {
+      return {
+        status: "ok" as const,
+        assignments: [
+          { id: "a1", principalId: "sara", roleName: "finance", scope: { kind: "organization" as const, id: "acme" }, startsAt: "2025-01-01T00:00:00.000Z", expiresAt: "2026-01-01T00:00:00.000Z" },
+          { id: "a2", principalId: "sara", roleName: "finance", scope: { kind: "organization" as const, id: "acme" }, expiresAt: "2027-01-01T00:00:00.000Z" },
+          { id: "a3", principalId: "sara", roleName: "finance", scope: { kind: "organization" as const, id: "beta" }, expiresAt: "2024-01-01T00:00:00.000Z" },
+        ],
+        directEntries: [
+          { id: "d1", principalId: "sara", action: "invoice:approve" as const, effect: "grant" as const, scope: { kind: "global" as const }, startsAt: "2025-02-01T00:00:00Z", restrictions: { resource: "invoice" } },
+          { id: "d2", principalId: "sara", action: "invoice:approve" as const, effect: "deny" as const, scope: { kind: "organization" as const, id: "acme" }, expiresAt: "2025-12-31T23:59:59Z", schedule: { timezone: "UTC", weeks: [{ day: "monday" as const, times: [{ start: "09:00", end: "17:00" }] }] } },
+          { id: "d3", principalId: "sara", action: "invoice:approve" as const, effect: "deny" as const, scope: { kind: "organization" as const, id: "beta" } },
+        ],
+        roleDefinitions: definitions,
+      };
+    },
+    ...overrides,
+  } satisfies AccessInspectionAdapter<"invoice:approve" | "invoice:read", "orgId">;
+}
+
+describe("inspectAccess", () => {
+  it("returns a scoped read-only report with original origins, identity, and restrictions", async () => {
+    const report = await inspectAccess(adapter(), { principalId: "sara", orgId: "acme" });
+    expect(report.status).toBe("ok");
+    if (report.status !== "ok") throw new Error("expected complete report");
+    expect(report.report.roleAssignments).toHaveLength(2);
+    expect(report.report.roleAssignments[0]).toMatchObject({ id: "a1", startsAt: "2025-01-01T00:00:00.000Z", expiresAt: "2026-01-01T00:00:00.000Z", actions: [{ action: "invoice:approve", startsAt: "2025-01-01T00:00:00.000Z", expiresAt: "2026-01-01T00:00:00.000Z", restrictions: { resource: "invoice" } }] });
+    expect(report.report.roleAssignments[1]).toMatchObject({ id: "a2", expiresAt: "2027-01-01T00:00:00.000Z" });
+    expect(report.report.roleAssignments[0]?.actions.some((action) => action.action === "invoice:delete")).toBe(false);
+    expect(report.report.directAllows).toHaveLength(1);
+    expect(report.report.directAllows[0]).toMatchObject({ id: "d1", scope: { kind: "global" }, startsAt: "2025-02-01T00:00:00Z", restrictions: { resource: "invoice" } });
+    expect(report.report.directDenies).toHaveLength(1);
+    expect(report.report.directDenies[0]).toMatchObject({ id: "d2", scope: { kind: "organization", id: "acme" }, expiresAt: "2025-12-31T23:59:59Z", schedule: { timezone: "UTC" } });
+    expect(Object.isFrozen(report.report.roleAssignments)).toBe(true);
+    expect(report.report.directAllows).not.toContainEqual(expect.objectContaining({ id: "d2" }));
+  });
+
+  it("returns all arrays for role-only, direct-only, and empty views", async () => {
+    const roleOnly = await inspectAccess(adapter({ async read() {
+      return { status: "ok", assignments: [{ id: "a", principalId: "sara", roleName: "finance", scope: { kind: "organization", id: "acme" } }], directEntries: [], roleDefinitions: definitions };
+    } }), { principalId: "sara", orgId: "acme" });
+    expect(roleOnly).toMatchObject({ status: "ok", report: { roleAssignments: [{ id: "a" }], directAllows: [], directDenies: [] } });
+
+    const directOnly = await inspectAccess(adapter({ async read() {
+      return { status: "ok", assignments: [], directEntries: [{ id: "d", principalId: "sara", action: "invoice:read", effect: "grant", scope: { kind: "organization", id: "acme" } }], roleDefinitions: [] };
+    } }), { principalId: "sara", orgId: "acme" });
+    expect(directOnly).toMatchObject({ status: "ok", report: { roleAssignments: [], directAllows: [{ id: "d" }], directDenies: [] } });
+
+    const empty = await inspectAccess(adapter({ async read() { return { status: "ok", assignments: [], directEntries: [], roleDefinitions: [] }; } }), { principalId: "sara", orgId: "acme" });
+    expect(empty).toEqual({ status: "ok", report: { roleAssignments: [], directAllows: [], directDenies: [] } });
+  });
+
+  it("supports code-owned mappings without falling back to removed stored definitions", async () => {
+    const code = adapter({ roleDefinitions: { kind: "code", definitions }, async read() {
+      return { status: "ok", assignments: [{ id: "a", principalId: "sara", roleName: "finance", scope: { kind: "organization", id: "acme" } }], directEntries: [] };
+    } });
+    const report = await inspectAccess(code, { principalId: "sara", orgId: "acme" });
+    expect(report.status).toBe("ok");
+    if (report.status === "ok") expect(report.report.roleAssignments[0]?.actions[0]?.action).toBe("invoice:approve");
+
+    const stored = adapter({ async read() {
+      return { status: "ok", assignments: [{ id: "a", principalId: "sara", roleName: "finance", scope: { kind: "organization", id: "acme" } }], directEntries: [], roleDefinitions: [] };
+    } });
+    await expect(inspectAccess(stored, { principalId: "sara", orgId: "acme" })).rejects.toThrow(/missing role definition/i);
+  });
+
+  it("separates unsupported and unavailable from empty success", async () => {
+    for (const status of ["unsupported", "unavailable"] as const) {
+      const result = await inspectAccess(adapter({ async read() { return { status }; } }), { principalId: "sara", orgId: "acme" });
+      expect(result).toEqual({ status });
+      expect(result).not.toHaveProperty("report");
+    }
+    const unsupportedPayload = adapter({ async read() { return { status: "unsupported", assignments: [] } as never; } });
+    const unavailablePayload = adapter({ async read() { return { status: "unavailable", roleDefinitions: [] } as never; } });
+    await expect(inspectAccess(unsupportedPayload, { principalId: "sara", orgId: "acme" })).rejects.toThrow(/contract violation/i);
+    await expect(inspectAccess(unavailablePayload, { principalId: "sara", orgId: "acme" })).rejects.toThrow(/contract violation/i);
+  });
+
+  it("rejects malformed or cross-principal adapter data as a contract fault", async () => {
+    const malformed = adapter({ async read() {
+      return { status: "ok", assignments: [], directEntries: [{ id: "x", principalId: "other", action: "invoice:approve", effect: "grant", scope: { kind: "global" } }], roleDefinitions: [] };
+    } });
+    await expect(inspectAccess(malformed, { principalId: "sara", orgId: "acme" })).rejects.toThrow(/contract violation/i);
+    const foreignAssignment = adapter({ async read() {
+      return { status: "ok", assignments: [{ id: "a", principalId: "other", roleName: "finance", scope: { kind: "organization", id: "acme" } }], directEntries: [], roleDefinitions: definitions };
+    } });
+    await expect(inspectAccess(foreignAssignment, { principalId: "sara", orgId: "acme" })).rejects.toThrow(/another principal/i);
+    const invalidBounds = [
+      { assignments: [{ id: "a", principalId: "sara", roleName: "finance", scope: { kind: "organization", id: "acme" }, startsAt: "not-a-date" }], directEntries: [], roleDefinitions: definitions },
+      { assignments: [{ id: "a", principalId: "sara", roleName: "finance", scope: { kind: "organization", id: "acme" }, expiresAt: "2024-02-30T00:00:00Z" }], directEntries: [], roleDefinitions: definitions },
+      { assignments: [], directEntries: [], roleDefinitions: [{ name: "finance", actions: [{ action: "invoice:approve", expiresAt: "not-a-date" }] }] },
+    ];
+    for (const data of invalidBounds) {
+      const invalidValidity = adapter({ async read() { return { status: "ok", ...data } as never; } });
+      await expect(inspectAccess(invalidValidity, { principalId: "sara", orgId: "acme" })).rejects.toThrow(/contract violation/i);
+    }
+    const invalidSchedule = adapter({ async read() {
+      return { status: "ok", assignments: [], directEntries: [{ id: "d", principalId: "sara", action: "invoice:read", effect: "grant", scope: { kind: "global" }, schedule: { timezone: "UTC", dates: [{ date: "2025-02-31", times: [] }] } }], roleDefinitions: [] } as never;
+    } });
+    await expect(inspectAccess(invalidSchedule, { principalId: "sara", orgId: "acme" })).rejects.toThrow(/contract violation/i);
+    const invalidTimezone = adapter({ async read() {
+      return { status: "ok", assignments: [], directEntries: [{ id: "d", principalId: "sara", action: "invoice:read", effect: "grant", scope: { kind: "global" }, schedule: { timezone: "Not/AZone", weeks: [] } }], roleDefinitions: [] } as never;
+    } });
+    await expect(inspectAccess(invalidTimezone, { principalId: "sara", orgId: "acme" })).rejects.toThrow(/contract violation/i);
+    const unknownAction = adapter({ async read() {
+      return { status: "ok", assignments: [], directEntries: [{ id: "x", principalId: "sara", action: "invoice:archive", effect: "grant", scope: { kind: "global" } }], roleDefinitions: [] } as never;
+    } });
+    await expect(inspectAccess(unknownAction, { principalId: "sara", orgId: "acme" })).rejects.toThrow(/unknown direct action/i);
+  });
+
+  it("rejects a scope-field collision and refuses undeclared adapter metadata", async () => {
+    const collision: AccessInspectionAdapter<"invoice:approve", "principalId"> = {
+      organizationField: "principalId",
+      actionCatalog: ["invoice:approve"],
+      roleDefinitions: { kind: "stored" },
+      async read() { return { status: "ok", assignments: [], directEntries: [], roleDefinitions: [] }; },
+    };
+    await expect(inspectAccess(collision, { principalId: "sara" })).rejects.toThrow(/organization field/i);
+
+    const extraAssignment = adapter({ async read() {
+      return { status: "ok", assignments: [{ id: "a", principalId: "sara", roleName: "finance", scope: { kind: "organization", id: "acme" }, internalNote: "private" }], directEntries: [], roleDefinitions: definitions } as never;
+    } });
+    await expect(inspectAccess(extraAssignment, { principalId: "sara", orgId: "acme" })).rejects.toThrow(/contract violation/i);
+    const symbolMetadata = adapter({ async read() {
+      const row = Object.assign({ id: "a", principalId: "sara", roleName: "finance", scope: { kind: "organization", id: "acme" } }, { [Symbol.for("internal")]: "private" });
+      return { status: "ok", assignments: [row], directEntries: [], roleDefinitions: definitions } as never;
+    } });
+    await expect(inspectAccess(symbolMetadata, { principalId: "sara", orgId: "acme" })).rejects.toThrow(/contract violation/i);
+
+    const extraAction = adapter({ async read() {
+      return { status: "ok", assignments: [], directEntries: [], roleDefinitions: [{ name: "finance", actions: [{ action: "invoice:approve", privateGrantSource: "db" }] }] } as never;
+    } });
+    await expect(inspectAccess(extraAction, { principalId: "sara", orgId: "acme" })).rejects.toThrow(/contract violation/i);
+
+    const extraDefinition = adapter({ async read() {
+      return { status: "ok", assignments: [], directEntries: [], roleDefinitions: [{ name: "finance", actions: [], internalId: "db-row" }] } as never;
+    } });
+    await expect(inspectAccess(extraDefinition, { principalId: "sara", orgId: "acme" })).rejects.toThrow(/contract violation/i);
+
+    const extraEntry = adapter({ async read() {
+      return { status: "ok", assignments: [], directEntries: [{ id: "d", principalId: "sara", action: "invoice:approve", effect: "grant", scope: { kind: "global" }, internalNote: "private" }], roleDefinitions: [] } as never;
+    } });
+    await expect(inspectAccess(extraEntry, { principalId: "sara", orgId: "acme" })).rejects.toThrow(/contract violation/i);
+  });
+
+  it("rejects accessors and sparse adapter arrays without evaluating getters", async () => {
+    let getterCalls = 0;
+    const getterResult = adapter({ async read() {
+      const result = { assignments: [], directEntries: [], roleDefinitions: [] };
+      Object.defineProperty(result, "status", { enumerable: true, get() { getterCalls += 1; return "ok"; } });
+      return result as never;
+    } });
+    await expect(inspectAccess(getterResult, { principalId: "sara", orgId: "acme" })).rejects.toThrow(/contract violation/i);
+    expect(getterCalls).toBe(0);
+
+    const accessorAssignment = adapter({ async read() {
+      const assignment = { id: "a", roleName: "finance", scope: { kind: "organization", id: "acme" } };
+      Object.defineProperty(assignment, "principalId", { enumerable: true, get() { getterCalls += 1; return "sara"; } });
+      return { status: "ok", assignments: [assignment], directEntries: [], roleDefinitions: definitions } as never;
+    } });
+    await expect(inspectAccess(accessorAssignment, { principalId: "sara", orgId: "acme" })).rejects.toThrow(/contract violation/i);
+    expect(getterCalls).toBe(0);
+
+    const hiddenAssignment = adapter({ async read() {
+      const assignment = { id: "a", principalId: "sara", roleName: "finance", scope: { kind: "organization", id: "acme" } };
+      Object.defineProperty(assignment, "internalNote", { value: "private", enumerable: false });
+      return { status: "ok", assignments: [assignment], directEntries: [], roleDefinitions: definitions } as never;
+    } });
+    await expect(inspectAccess(hiddenAssignment, { principalId: "sara", orgId: "acme" })).rejects.toThrow(/contract violation/i);
+
+    const sparseAssignments = adapter({ async read() {
+      return { status: "ok", assignments: new Array(1), directEntries: [], roleDefinitions: [] } as never;
+    } });
+    await expect(inspectAccess(sparseAssignments, { principalId: "sara", orgId: "acme" })).rejects.toThrow(/contract violation/i);
+
+    const sparseSchedule = adapter({ async read() {
+      return { status: "ok", assignments: [], directEntries: [{ id: "d", principalId: "sara", action: "invoice:approve", effect: "grant", scope: { kind: "global" }, schedule: { timezone: "UTC", weeks: new Array(1) } }], roleDefinitions: [] } as never;
+    } });
+    await expect(inspectAccess(sparseSchedule, { principalId: "sara", orgId: "acme" })).rejects.toThrow(/contract violation/i);
+  });
+
+  it("lets a host route authorize before reading and returns the report only after authorization", async () => {
+    let reads = 0;
+    const source = adapter({ async read() {
+      reads += 1;
+      return { status: "ok", assignments: [], directEntries: [], roleDefinitions: [] };
+    } });
+    async function hostRoute(canInspect: boolean) {
+      if (!canInspect) return { status: 403 as const };
+      return { status: 200 as const, body: await inspectAccess(source, { principalId: "sara", orgId: "acme" }) };
+    }
+    expect(await hostRoute(false)).toEqual({ status: 403 });
+    expect(reads).toBe(0);
+    expect(await hostRoute(true)).toEqual({ status: 200, body: { status: "ok", report: { roleAssignments: [], directAllows: [], directDenies: [] } } });
+    expect(reads).toBe(1);
+  });
+});

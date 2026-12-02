@@ -1,11 +1,60 @@
-import { evaluate, toPublic } from "@mizan/core";
+import { createMizan, evaluate, inspectAccess, toPublic, type AccessInspectionAdapter } from "@mizan/core";
 import { expandRoles } from "@mizan/core/normalization";
 
 function assert(condition: unknown, message: string): asserts condition {
   if (!condition) throw new Error(`Packed core consumer failed: ${message}`);
 }
 
+const codeMapped: AccessInspectionAdapter<"records:read" | "records:manage", "orgId"> = {
+  organizationField: "orgId",
+  actionCatalog: ["records:read", "records:manage"],
+  roleDefinitions: { kind: "code", definitions: [{ name: "reader", actions: [{ action: "records:read" }] }] },
+  async read() {
+    return { status: "ok", assignments: [{ id: "a1", principalId: "p-1", roleName: "reader", scope: { kind: "organization", id: "org-a" } }], directEntries: [] };
+  },
+};
+const storedMapped: AccessInspectionAdapter<"records:read" | "records:manage", "workspaceId"> = {
+  organizationField: "workspaceId",
+  actionCatalog: ["records:read", "records:manage"],
+  roleDefinitions: { kind: "stored" },
+  async read() {
+    return { status: "ok", assignments: [], directEntries: [], roleDefinitions: [] };
+  },
+};
+if (false) {
+  // @ts-expect-error a tenant-bound adapter requires its host-defined scope field
+  void inspectAccess(codeMapped, { principalId: "p-1" });
+}
+// @ts-expect-error the adapter action catalog cannot be narrowed to a different catalog
+const invalidAction: AccessInspectionAdapter<"records:read", "orgId"> = { ...codeMapped };
+void invalidAction;
+
 export async function run(): Promise<void> {
+  const decisionOnly = createMizan();
+  decisionOnly.registerSource("decisions", {
+    async resolve() { return { status: "facts", facts: [{ permission: "records:read", effect: "grant" }] }; },
+  });
+  assert((await decisionOnly.forPrincipal("p-1").can("records:read")), "decision-only source works without inspection support");
+
+  const inspection = await inspectAccess(codeMapped, { principalId: "p-1", orgId: "org-a" });
+  if (false) {
+    // @ts-expect-error report is available only after narrowing status to ok
+    void inspection.report;
+  }
+  if (inspection.status === "ok") {
+    const action: "records:read" | "records:manage" | undefined = inspection.report.roleAssignments[0]?.actions[0]?.action;
+    assert(action === "records:read", "packed inspection retains the typed code-defined action");
+    // @ts-expect-error an action outside the adapter catalog cannot be inferred from the report
+    const invalidReportAction: "records:archive" | undefined = inspection.report.roleAssignments[0]?.actions[0]?.action;
+    void invalidReportAction;
+    if (false) {
+      // @ts-expect-error complete success reports expose readonly arrays
+      inspection.report.directAllows = [];
+    }
+  }
+  const stored = await inspectAccess(storedMapped, { principalId: "p-1", workspaceId: "org-a" });
+  assert(stored.status === "ok" && stored.report.directDenies.length === 0, "stored definitions support the required host scope");
+
   const normalized = expandRoles(
     [{ name: "reader", permissions: [{ permission: "records:read", effect: "grant" }] }],
     [{ roleName: "reader" }],
