@@ -417,16 +417,22 @@ export async function inspectAccess<Action extends string, OrganizationField ext
     contractFault("the configured role-definition authority did not return valid definitions");
   }
   const actions = new Set<string>(actionCatalog);
-  const definitionByName = new Map<string, InspectionRoleDefinition<Action>>();
+  const organizationId = query[adapter.organizationField];
+  const definitionByName = new Map<string, {
+    readonly definition: InspectionRoleDefinition<Action>;
+    readonly applicableActions: readonly InspectionAction<Action>[];
+  }>();
   for (const definition of definitions) {
     if (definitionByName.has(definition.name)) contractFault(`duplicate role definition ${definition.name}`);
     for (const action of definition.actions) {
       if (!actions.has(action.action)) contractFault(`unknown action ${action.action} in role definition ${definition.name}`);
     }
-    definitionByName.set(definition.name, definition);
+    definitionByName.set(definition.name, {
+      definition,
+      applicableActions: definition.actions.filter((action) => action.scope === undefined || applicable(action.scope, organizationId)),
+    });
   }
 
-  const organizationId = query[adapter.organizationField];
   accountReportEnvelope(inspectionBudget);
   const assignments: InspectionRoleAssignmentReport<Action>[] = [];
   const seenAssignmentIds = new Set<string>();
@@ -435,12 +441,9 @@ export async function inspectAccess<Action extends string, OrganizationField ext
     if (seenAssignmentIds.has(assignment.id)) contractFault(`duplicate assignment identity ${assignment.id}`);
     seenAssignmentIds.add(assignment.id);
     if (!applicable(assignment.scope, organizationId)) continue;
-    const definition = definitionByName.get(assignment.roleName);
-    if (!definition) contractFault(`missing role definition for ${assignment.roleName}`);
-    const actions = definition.actions.filter((action) => {
-      const scope = action.scope;
-      return scope === undefined || applicable(scope, organizationId);
-    });
+    const role = definitionByName.get(assignment.roleName);
+    if (!role) contractFault(`missing role definition for ${assignment.roleName}`);
+    const actions = role.applicableActions;
     accountReportArrayItem(inspectionBudget, "role assignments");
     assignments.push(copyInspectionAssignment(assignment, actions, inspectionBudget));
   }
