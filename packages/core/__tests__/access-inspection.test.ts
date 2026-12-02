@@ -178,6 +178,14 @@ describe("inspectAccess", () => {
       ], directEntries: [], roleDefinitions: definitions };
     } });
     await expect(inspectAccess(applicableDuplicates, { principalId: "sara", orgId: "acme" })).rejects.toThrow(/duplicate assignment identity/i);
+
+    const globalAndOrganizationDuplicates = adapter({ async read() {
+      return { status: "ok", assignments: [
+        { id: "same", principalId: "sara", roleName: "finance", scope: { kind: "global" } },
+        { id: "same", principalId: "sara", roleName: "finance", scope: { kind: "organization", id: "acme" } },
+      ], directEntries: [], roleDefinitions: definitions };
+    } });
+    await expect(inspectAccess(globalAndOrganizationDuplicates, { principalId: "sara", orgId: "acme" })).rejects.toThrow(/duplicate assignment identity/i);
   });
 
   it("rejects malformed foreign rows and rows for another principal", async () => {
@@ -272,6 +280,14 @@ describe("inspectAccess", () => {
       ] } as never;
     } });
     expect(await inspectAccess(source, { principalId: "sara", orgId: "acme" })).toMatchObject({ status: "ok", report: { directAllows: [{ id: "shared" }], directDenies: [] } });
+
+    const applicableDuplicates = adapter({ async read() {
+      return { status: "ok", assignments: [], roleDefinitions: [], directEntries: [
+        { id: "same", principalId: "sara", action: "invoice:read", effect: "grant", scope: { kind: "global" } },
+        { id: "same", principalId: "sara", action: "invoice:read", effect: "deny", scope: { kind: "organization", id: "acme" } },
+      ] };
+    } });
+    await expect(inspectAccess(applicableDuplicates, { principalId: "sara", orgId: "acme" })).rejects.toThrow(/duplicate direct-entry identity/i);
   });
 
   it("copies nested restrictions as frozen safe data and rejects invalid shapes without getters", async () => {
