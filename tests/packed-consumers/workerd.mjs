@@ -34,7 +34,7 @@ export async function stopWorkerd(child, closed, waitMs = 2000) {
   }
 }
 
-export async function testWorkerd({ cwd, mode, executable }) {
+export async function testWorkerd({ cwd, mode, executable, spawnChild = spawn, shutdownWaitMs }) {
   const binary = executable ?? "workerd";
   const version = spawnSync(binary, ["--version"], { encoding: "utf8", timeout: 10_000 });
   if (version.status !== 0) {
@@ -87,7 +87,7 @@ const config :Workerd.Config = (
   await once(reservation, "listening");
   const port = reservation.address().port;
   await new Promise((resolve, reject) => reservation.close((error) => error ? reject(error) : resolve()));
-  const child = spawn(binary, ["serve", "worker.capnp", "--socket-addr", `http=127.0.0.1:${port}`], { cwd, stdio: ["ignore", "pipe", "pipe"] });
+  const child = spawnChild(binary, ["serve", "worker.capnp", "--socket-addr", `http=127.0.0.1:${port}`], { cwd, stdio: ["ignore", "pipe", "pipe"] });
   let output = "";
   child.stdout.on("data", (chunk) => { output += chunk; });
   child.stderr.on("data", (chunk) => { output += chunk; });
@@ -111,7 +111,7 @@ const config :Workerd.Config = (
     verificationError = error;
     throw error;
   } finally {
-    try { await stopWorkerd(child, closed); }
+    try { await stopWorkerd(child, closed, shutdownWaitMs); }
     catch (error) {
       if (verificationError) throw new AggregateError([verificationError, error], "workerd verification and shutdown failed");
       throw error;
