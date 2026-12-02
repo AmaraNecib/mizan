@@ -142,6 +142,43 @@ describe("inspectAccess", () => {
     await expect(restrictionResult(entries(10_000, () => ({})) as Record<string, unknown>)).rejects.toThrow(/contract violation/i);
   });
 
+  it("bounds top-level arrays and aggregate nested inspection data", async () => {
+    const atCollectionLimit = adapter({
+      actionCatalog: Array.from({ length: 10_000 }, (_, index) => `action-${index}`) as never,
+      async read() { return { status: "ok", assignments: [], directEntries: [], roleDefinitions: [] }; },
+    });
+    expect((await inspectAccess(atCollectionLimit, { principalId: "sara", orgId: "acme" })).status).toBe("ok");
+
+    let oversizedCatalogRead = false;
+    const oversizedCatalog = adapter({
+      actionCatalog: Array.from({ length: 10_001 }, (_, index) => `action-${index}`) as never,
+      async read() { oversizedCatalogRead = true; return { status: "ok", assignments: [], directEntries: [], roleDefinitions: [] }; },
+    });
+    await expect(inspectAccess(oversizedCatalog, { principalId: "sara", orgId: "acme" })).rejects.toThrow(/contract violation/i);
+    expect(oversizedCatalogRead).toBe(false);
+
+    const largeRestriction = () => Object.assign(
+      { flags: new Array(4_000).fill(true) },
+      Object.fromEntries(Array.from({ length: 5_000 }, (_, index) => [`key-${index}`, true])),
+    );
+    const repeatedRows = Array.from({ length: 12 }, (_, index) => ({
+      id: `d${index}`, principalId: "sara", action: "invoice:read", effect: "grant" as const,
+      scope: { kind: "global" as const }, restrictions: largeRestriction(),
+    }));
+    const aggregateOverflow = adapter({ async read() {
+      return { status: "ok", assignments: [], directEntries: repeatedRows, roleDefinitions: [] };
+    } });
+    await expect(inspectAccess(aggregateOverflow, { principalId: "sara", orgId: "acme" })).rejects.toThrow(/contract violation/i);
+
+    const oversizedSchedule = adapter({ async read() {
+      return { status: "ok", assignments: [], directEntries: [{
+        id: "d", principalId: "sara", action: "invoice:read", effect: "grant", scope: { kind: "global" },
+        schedule: { timezone: "UTC", weeks: Array.from({ length: 10_001 }, () => ({ day: "monday", times: [] })) },
+      }], roleDefinitions: [] } as never;
+    } });
+    await expect(inspectAccess(oversizedSchedule, { principalId: "sara", orgId: "acme" })).rejects.toThrow(/contract violation/i);
+  });
+
   it("rejects inverted validity bounds and year 0000", async () => {
     const invalid = [
       { assignments: [{ id: "a", principalId: "sara", roleName: "finance", scope: { kind: "global" }, startsAt: "2025-01-02T00:00:00Z", expiresAt: "2025-01-01T00:00:00Z" }], directEntries: [], roleDefinitions: definitions },

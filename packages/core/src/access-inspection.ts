@@ -68,9 +68,11 @@ export interface AccessInspectionAdapter<Action extends string, OrganizationFiel
   /**
    * Return `unavailable` for expected store/read failures. Unexpected exceptions
    * (including adapter implementation bugs) reject and propagate to the caller.
-   * Restriction values in successful rows must be finite JSON-like data; accessors,
-   * symbols, custom prototypes, cycles and values exceeding the depth, entry or text
-   * budget are contract faults.
+   * Successful inspection data has a 10,000-item limit per array and shared limits
+   * of 100,000 nodes, 100,000 entries, 1,000,000 text units and 40 traversal levels.
+   * Restriction values must also be finite JSON-like data; accessors, symbols, custom
+   * prototypes, cycles and values exceeding their 32-level, 10,000-node, 10,000-entry
+   * or 100,000-text-unit budget are contract faults.
    */
   read(query: { readonly principalId: string } & Record<OrganizationField, string>): Promise<AccessInspectionReadResult<Action>>;
 }
@@ -102,13 +104,33 @@ function dataRecord(value: unknown, allowed: readonly string[]): Record<string, 
   }
 }
 
+const MAX_INSPECTION_ARRAY_LENGTH = 10_000;
+const MAX_INSPECTION_NODES = 100_000;
+const MAX_INSPECTION_ENTRIES = 100_000;
+const MAX_INSPECTION_TEXT = 1_000_000;
+
+interface CopyBudget {
+  nodes: number;
+  entries: number;
+  text: number;
+  readonly maxNodes: number;
+  readonly maxEntries: number;
+  readonly maxText: number;
+  readonly maxArrayLength: number;
+  readonly maxDepth: number;
+}
+
+function createCopyBudget(limits = { nodes: 10_000, entries: 10_000, text: 100_000, arrayLength: 10_000, depth: 32 }): CopyBudget {
+  return { nodes: 0, entries: 0, text: 0, maxNodes: limits.nodes, maxEntries: limits.entries, maxText: limits.text, maxArrayLength: limits.arrayLength, maxDepth: limits.depth };
+}
+
 function dataArray(value: unknown): unknown[] | undefined {
   if (!Array.isArray(value)) return undefined;
   try {
     if (Object.getPrototypeOf(value) !== Array.prototype) return undefined;
     const lengthDescriptor = Object.getOwnPropertyDescriptor(value, "length");
     const length = lengthDescriptor?.value;
-    if (!Number.isSafeInteger(length) || length < 0) return undefined;
+    if (!Number.isSafeInteger(length) || length < 0 || length > MAX_INSPECTION_ARRAY_LENGTH) return undefined;
     const result: unknown[] = [];
     for (const key of Reflect.ownKeys(value)) {
       if (key === "length") continue;
@@ -208,21 +230,21 @@ function validBounds(record: Record<string, unknown>): boolean {
     timestampValue(record.startsAt as string) <= timestampValue(record.expiresAt as string);
 }
 
-function copySafeData(value: unknown, depth = 0, budget = { nodes: 0, entries: 0, text: 0 }, ancestors = new Set<object>()): unknown {
-  if (depth > 32) return undefined;
+function copySafeData(value: unknown, depth = 0, budget = createCopyBudget(), ancestors = new Set<object>()): unknown {
+  if (depth > budget.maxDepth) return undefined;
   if (typeof value === "string") {
     budget.text += value.length;
-    return budget.text <= 100_000 ? value : undefined;
+    return budget.text <= budget.maxText ? value : undefined;
   }
   if (value === null || typeof value === "boolean") return value;
   if (typeof value === "number") return Number.isFinite(value) ? value : undefined;
-  if (typeof value !== "object" || depth > 32 || ++budget.nodes > 10_000 || ancestors.has(value)) return undefined;
+  if (typeof value !== "object" || ++budget.nodes > budget.maxNodes || ancestors.has(value)) return undefined;
   ancestors.add(value);
   try {
     if (Array.isArray(value)) {
       const length = Object.getOwnPropertyDescriptor(value, "length")?.value;
-      if (!Number.isSafeInteger(length) || length < 0 || length > 10_000) return undefined;
-      if (Object.getPrototypeOf(value) !== Array.prototype || budget.entries + length > 10_000) return undefined;
+      if (!Number.isSafeInteger(length) || length < 0 || length > budget.maxArrayLength) return undefined;
+      if (Object.getPrototypeOf(value) !== Array.prototype || budget.entries + length > budget.maxEntries) return undefined;
       budget.entries += length;
       const keys = Reflect.ownKeys(value);
       if (keys.length !== length + 1) return undefined;
@@ -239,13 +261,13 @@ function copySafeData(value: unknown, depth = 0, budget = { nodes: 0, entries: 0
     const prototype = Object.getPrototypeOf(value);
     if (prototype !== Object.prototype && prototype !== null) return undefined;
     const keys = Reflect.ownKeys(value);
-    if (keys.length > 10_000 || budget.entries + keys.length > 10_000) return undefined;
+    if (keys.length > budget.maxEntries || budget.entries + keys.length > budget.maxEntries) return undefined;
     budget.entries += keys.length;
     const copy: Record<string, unknown> = Object.create(null);
     for (const key of keys) {
       if (typeof key !== "string") return undefined;
       budget.text += key.length;
-      if (budget.text > 100_000) return undefined;
+      if (budget.text > budget.maxText) return undefined;
       const descriptor = Object.getOwnPropertyDescriptor(value, key);
       if (!descriptor || !("value" in descriptor) || !descriptor.enumerable) return undefined;
       const item = copySafeData(descriptor.value, depth + 1, budget, ancestors);
@@ -260,10 +282,16 @@ function copySafeData(value: unknown, depth = 0, budget = { nodes: 0, entries: 0
   }
 }
 
-function copiedRestrictions(value: unknown): Readonly<Record<string, unknown>> | undefined {
+function copiedRestrictions(value: unknown, budget = createCopyBudget()): Readonly<Record<string, unknown>> | undefined {
   if (value === undefined) return undefined;
-  const copy = copySafeData(value);
+  const copy = copySafeData(value, 0, budget);
   return copy !== null && typeof copy === "object" && !Array.isArray(copy) ? copy as Readonly<Record<string, unknown>> : undefined;
+}
+
+function copyInspectionData<Value>(value: unknown, budget: CopyBudget, label: string): Value {
+  const copy = copySafeData(value, 0, budget);
+  if (copy === undefined) contractFault(`${label} exceeds inspection limits or contains unsupported data`);
+  return copy as Value;
 }
 
 function copyValidatedData<Value>(value: unknown, label: string): Value {
@@ -357,11 +385,23 @@ export async function inspectAccess<Action extends string, OrganizationField ext
     contractFault("adapter organization field must differ from principalId, and required principal/organization query values must be valid");
   }
 
-  const roleAuthority = dataRecord(adapter.roleDefinitions, ["kind", "definitions"]);
-  const actionCatalog = dataArray(adapter.actionCatalog);
-  if (!roleAuthority || (roleAuthority.kind !== "stored" && roleAuthority.kind !== "code") ||
-    (roleAuthority.kind === "stored" && Object.hasOwn(roleAuthority, "definitions")) ||
-    !actionCatalog || !actionCatalog.every((action): action is string => typeof action === "string" && action.length > 0) ||
+  const inspectionBudget = createCopyBudget({
+    nodes: MAX_INSPECTION_NODES,
+    entries: MAX_INSPECTION_ENTRIES,
+    text: MAX_INSPECTION_TEXT,
+    arrayLength: MAX_INSPECTION_ARRAY_LENGTH,
+    depth: 40,
+  });
+  const roleAuthorityInput = dataRecord(adapter.roleDefinitions, ["kind", "definitions"]);
+  if (!roleAuthorityInput || (roleAuthorityInput.kind !== "stored" && roleAuthorityInput.kind !== "code") ||
+    (roleAuthorityInput.kind === "stored" && Object.hasOwn(roleAuthorityInput, "definitions"))) {
+    contractFault("adapter role authority or action catalog is invalid");
+  }
+  const roleAuthoritySnapshot = copyInspectionData<Record<string, unknown>>(roleAuthorityInput, inspectionBudget, "role authority");
+  const roleAuthority = dataRecord(roleAuthoritySnapshot, ["kind", "definitions"]);
+  const actionCatalogSnapshot = copyInspectionData<unknown[]>(adapter.actionCatalog, inspectionBudget, "action catalog");
+  const actionCatalog = dataArray(actionCatalogSnapshot);
+  if (!roleAuthority || !actionCatalog || !actionCatalog.every((action): action is string => typeof action === "string" && action.length > 0) ||
     new Set(actionCatalog).size !== actionCatalog.length) {
     contractFault("adapter role authority or action catalog is invalid");
   }
@@ -376,12 +416,17 @@ export async function inspectAccess<Action extends string, OrganizationField ext
     return Object.freeze({ status: read.status });
   }
 
-  const assignmentRows = dataArray(read.assignments);
-  const directEntries = dataArray(read.directEntries);
+  const readPayload = copyInspectionData<Record<string, unknown>>({
+    assignments: read.assignments,
+    directEntries: read.directEntries,
+    ...(roleAuthority.kind === "stored" ? { roleDefinitions: read.roleDefinitions } : {}),
+  }, inspectionBudget, "adapter result");
+  const assignmentRows = dataArray(readPayload.assignments);
+  const directEntries = dataArray(readPayload.directEntries);
   if (!assignmentRows || !assignmentRows.every(validateAssignment) || !directEntries || !directEntries.every(validateEntry<Action>)) {
     contractFault("adapter must return complete, valid assignment and direct-entry arrays");
   }
-  const definitionsRaw = roleAuthority.kind === "stored" ? read.roleDefinitions : roleAuthority.definitions;
+  const definitionsRaw = roleAuthority.kind === "stored" ? readPayload.roleDefinitions : roleAuthority.definitions;
   const definitions = dataArray(definitionsRaw);
   if (!definitions || !definitions.every(validateDefinition<Action>)) {
     contractFault("the configured role-definition authority did not return valid definitions");
