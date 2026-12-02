@@ -1,4 +1,4 @@
-import { createMizan, evaluate, inspectAccess, toPublic, type AccessInspectionAdapter } from "@mizan/core";
+import { createMizan, evaluate, inspectAccess, toPublic, type AccessInspectionAdapter, type InspectionAction } from "@mizan/core";
 import { expandRoles } from "@mizan/core/normalization";
 
 function assert(condition: unknown, message: string): asserts condition {
@@ -8,9 +8,15 @@ function assert(condition: unknown, message: string): asserts condition {
 const codeMapped: AccessInspectionAdapter<"records:read" | "records:manage", "orgId"> = {
   organizationField: "orgId",
   actionCatalog: ["records:read", "records:manage"],
-  roleDefinitions: { kind: "code", definitions: [{ name: "reader", actions: [{ action: "records:read" }] }] },
+  roleDefinitions: { kind: "code", definitions: [
+    { name: "reader", actions: [{ action: "records:read" }] },
+    { name: "auditor", actions: [{ action: "records:read" }] },
+  ] },
   async read() {
-    return { status: "ok", assignments: [{ id: "a1", principalId: "p-1", roleName: "reader", scope: { kind: "organization", id: "org-a" } }], directEntries: [] };
+    return { status: "ok", assignments: [
+      { id: "a1", principalId: "p-1", roleName: "reader", scope: { kind: "organization", id: "org-a" } },
+      { id: "a2", principalId: "p-1", roleName: "auditor", scope: { kind: "organization", id: "org-a" } },
+    ], directEntries: [] };
   },
 };
 const storedMapped: AccessInspectionAdapter<"records:read" | "records:manage", "workspaceId"> = {
@@ -28,6 +34,9 @@ if (false) {
 // @ts-expect-error the adapter action catalog cannot be narrowed to a different catalog
 const invalidAction: AccessInspectionAdapter<"records:read", "orgId"> = { ...codeMapped };
 void invalidAction;
+// @ts-expect-error role-definition actions cannot carry direct-entry identity fields
+const invalidRoleAction: InspectionAction<"records:read"> = { action: "records:read", effect: "grant" };
+void invalidRoleAction;
 
 export async function run(): Promise<void> {
   const decisionOnly = createMizan();
@@ -44,6 +53,13 @@ export async function run(): Promise<void> {
   if (inspection.status === "ok") {
     const action: "records:read" | "records:manage" | undefined = inspection.report.roleAssignments[0]?.actions[0]?.action;
     assert(action === "records:read", "packed inspection retains the typed code-defined action");
+    const auditorRows = inspection.report.roleAssignments.filter((assignment) => assignment.roleName === "auditor");
+    assert(auditorRows.length === 1 && auditorRows[0]?.id === "a2", "consumer can filter role rows without losing origin identity");
+    assert(inspection.report.roleAssignments.filter((assignment) => assignment.actions.some((item) => item.action === "records:read")).length === 2,
+      "the same action remains separately attributed to both roles");
+    const noFactsDecision = evaluate({ action: "records:read", at: 1_000, snapshot: { knownActions: ["records:read"], facts: [] } });
+    assert(noFactsDecision.outcome === "deny" && inspection.report.roleAssignments.length === 2,
+      "an inspection report describes records and does not itself grant a decision");
     // @ts-expect-error an action outside the adapter catalog cannot be inferred from the report
     const invalidReportAction: "records:archive" | undefined = inspection.report.roleAssignments[0]?.actions[0]?.action;
     void invalidReportAction;

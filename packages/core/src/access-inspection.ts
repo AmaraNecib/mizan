@@ -10,6 +10,7 @@ export interface InspectionAction<Action extends string = string> {
   readonly startsAt?: string;
   readonly expiresAt?: string;
   readonly schedule?: RecurringSchedule;
+  /** JSON-like restriction data; inspection validates, copies and freezes it recursively. */
   readonly restrictions?: Readonly<Record<string, unknown>>;
 }
 
@@ -64,6 +65,12 @@ export interface AccessInspectionAdapter<Action extends string, OrganizationFiel
   readonly organizationField: OrganizationField;
   readonly actionCatalog: readonly Action[];
   readonly roleDefinitions: RoleDefinitionAuthority<Action>;
+  /**
+   * Return `unavailable` for expected store/read failures. Unexpected exceptions
+   * (including adapter implementation bugs) reject and propagate to the caller.
+   * Restriction values in successful rows must be finite JSON-like data; accessors,
+   * symbols, custom prototypes, cycles and oversized trees are contract faults.
+   */
   read(query: { readonly principalId: string } & Record<OrganizationField, string>): Promise<AccessInspectionReadResult<Action>>;
 }
 
@@ -134,6 +141,7 @@ function validCalendarDate(value: unknown): value is string {
   const parts = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
   if (!parts) return false;
   const year = Number(parts[1]);
+  if (year < 1 || year > 9999) return false;
   const month = Number(parts[2]);
   const day = Number(parts[3]);
   const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
@@ -188,14 +196,70 @@ function validSchedule(value: unknown): value is RecurringSchedule {
   return validWeeks && validDates && (weeks !== undefined || dates !== undefined);
 }
 
+function validBounds(record: Record<string, unknown>): boolean {
+  return record.startsAt === undefined || record.expiresAt === undefined ||
+    Date.parse(record.startsAt as string) <= Date.parse(record.expiresAt as string);
+}
+
+function copySafeData(value: unknown, depth = 0, budget = { nodes: 0, entries: 0 }, ancestors = new Set<object>()): unknown {
+  if (value === null || typeof value === "string" || typeof value === "boolean") return value;
+  if (typeof value === "number") return Number.isFinite(value) ? value : undefined;
+  if (typeof value !== "object" || depth > 32 || ++budget.nodes > 10_000 || ancestors.has(value)) return undefined;
+  ancestors.add(value);
+  try {
+    if (Array.isArray(value)) {
+      const length = Object.getOwnPropertyDescriptor(value, "length")?.value;
+      if (!Number.isSafeInteger(length) || length < 0 || length > 10_000) return undefined;
+      if (Object.getPrototypeOf(value) !== Array.prototype || budget.entries + length > 10_000) return undefined;
+      budget.entries += length;
+      const keys = Reflect.ownKeys(value);
+      if (keys.length !== length + 1) return undefined;
+      const copy: unknown[] = [];
+      for (let index = 0; index < length; index += 1) {
+        const descriptor = Object.getOwnPropertyDescriptor(value, String(index));
+        if (!descriptor || !("value" in descriptor) || !descriptor.enumerable || descriptor.value === undefined) return undefined;
+        const item = copySafeData(descriptor.value, depth + 1, budget, ancestors);
+        if (item === undefined) return undefined;
+        copy.push(item);
+      }
+      return Object.freeze(copy);
+    }
+    const prototype = Object.getPrototypeOf(value);
+    if (prototype !== Object.prototype && prototype !== null) return undefined;
+    const keys = Reflect.ownKeys(value);
+    if (keys.length > 10_000 || budget.entries + keys.length > 10_000) return undefined;
+    budget.entries += keys.length;
+    const copy: Record<string, unknown> = Object.create(null);
+    for (const key of keys) {
+      if (typeof key !== "string") return undefined;
+      const descriptor = Object.getOwnPropertyDescriptor(value, key);
+      if (!descriptor || !("value" in descriptor) || !descriptor.enumerable) return undefined;
+      const item = copySafeData(descriptor.value, depth + 1, budget, ancestors);
+      if (item === undefined) return undefined;
+      copy[key] = item;
+    }
+    return Object.freeze(copy);
+  } catch {
+    return undefined;
+  } finally {
+    ancestors.delete(value);
+  }
+}
+
+function copiedRestrictions(value: unknown): Readonly<Record<string, unknown>> | undefined {
+  if (value === undefined) return undefined;
+  const copy = copySafeData(value);
+  return copy !== null && typeof copy === "object" && !Array.isArray(copy) ? copy as Readonly<Record<string, unknown>> : undefined;
+}
+
 function validateActionFields<Action extends string>(value: unknown): value is InspectionAction<Action> {
   const action = dataRecord(value, ["id", "principalId", "action", "effect", "scope", "startsAt", "expiresAt", "schedule", "restrictions"]);
   return action !== undefined && typeof action.action === "string" && action.action.length > 0 &&
     (action.scope === undefined || validScope(action.scope)) &&
     (action.startsAt === undefined || validTimestamp(action.startsAt)) &&
-    (action.expiresAt === undefined || validTimestamp(action.expiresAt)) &&
+    (action.expiresAt === undefined || validTimestamp(action.expiresAt)) && validBounds(action) &&
     (action.schedule === undefined || validSchedule(action.schedule)) &&
-    (action.restrictions === undefined || (action.restrictions !== null && typeof action.restrictions === "object" && !Array.isArray(action.restrictions)));
+    (action.restrictions === undefined || copiedRestrictions(action.restrictions) !== undefined);
 }
 
 function validateAction<Action extends string>(value: unknown): value is InspectionAction<Action> {
@@ -214,9 +278,40 @@ function validateAssignment(value: unknown): value is InspectionRoleAssignment {
   return assignment !== undefined && typeof assignment.id === "string" && assignment.id.length > 0 &&
     typeof assignment.principalId === "string" && typeof assignment.roleName === "string" && assignment.roleName.length > 0 &&
     validScope(assignment.scope) && (assignment.startsAt === undefined || validTimestamp(assignment.startsAt)) &&
-    (assignment.expiresAt === undefined || validTimestamp(assignment.expiresAt)) &&
+    (assignment.expiresAt === undefined || validTimestamp(assignment.expiresAt)) && validBounds(assignment) &&
     (assignment.schedule === undefined || validSchedule(assignment.schedule)) &&
-    (assignment.restrictions === undefined || (assignment.restrictions !== null && typeof assignment.restrictions === "object" && !Array.isArray(assignment.restrictions)));
+    (assignment.restrictions === undefined || copiedRestrictions(assignment.restrictions) !== undefined);
+}
+
+function copyInspectionAction<Action extends string>(action: InspectionAction<Action>): InspectionAction<Action> {
+  return Object.freeze({
+    ...action,
+    ...(action.scope === undefined ? {} : { scope: copySafeData(action.scope) as InspectionScope }),
+    ...(action.schedule === undefined ? {} : { schedule: copySafeData(action.schedule) as RecurringSchedule }),
+    ...(action.restrictions === undefined ? {} : { restrictions: copiedRestrictions(action.restrictions) }),
+  });
+}
+
+function copyInspectionAssignment<Action extends string>(
+  assignment: InspectionRoleAssignment,
+  actions: readonly InspectionAction<Action>[],
+): InspectionRoleAssignmentReport<Action> {
+  return Object.freeze({
+    ...assignment,
+    scope: copySafeData(assignment.scope) as InspectionScope,
+    ...(assignment.schedule === undefined ? {} : { schedule: copySafeData(assignment.schedule) as RecurringSchedule }),
+    ...(assignment.restrictions === undefined ? {} : { restrictions: copiedRestrictions(assignment.restrictions) }),
+    actions: Object.freeze([...actions]),
+  });
+}
+
+function copyInspectionEntry<Action extends string>(entry: InspectionDirectEntry<Action>): InspectionDirectEntry<Action> {
+  return Object.freeze({
+    ...entry,
+    scope: copySafeData(entry.scope) as InspectionScope,
+    ...(entry.schedule === undefined ? {} : { schedule: copySafeData(entry.schedule) as RecurringSchedule }),
+    ...(entry.restrictions === undefined ? {} : { restrictions: copiedRestrictions(entry.restrictions) }),
+  });
 }
 
 function validateEntry<Action extends string>(value: unknown): value is InspectionDirectEntry<Action> {
@@ -288,8 +383,8 @@ export async function inspectAccess<Action extends string, OrganizationField ext
     const actions = definition.actions.filter((action) => {
       const scope = action.scope;
       return scope === undefined || applicable(scope, organizationId);
-    });
-    assignments.push(Object.freeze({ ...assignment, actions: Object.freeze([...actions]) }));
+    }).map(copyInspectionAction);
+    assignments.push(copyInspectionAssignment(assignment, actions));
   }
 
   const directAllows: InspectionDirectEntry<Action>[] = [];
@@ -301,7 +396,7 @@ export async function inspectAccess<Action extends string, OrganizationField ext
     if (!actions.has(entry.action)) contractFault(`unknown direct action ${entry.action}`);
     seenEntryIds.add(entry.id);
     if (!applicable(entry.scope, organizationId)) continue;
-    (entry.effect === "grant" ? directAllows : directDenies).push(Object.freeze({ ...entry }));
+    (entry.effect === "grant" ? directAllows : directDenies).push(copyInspectionEntry(entry));
   }
 
   return Object.freeze({ status: "ok", report: Object.freeze({
