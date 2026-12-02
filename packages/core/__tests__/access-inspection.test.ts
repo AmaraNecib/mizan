@@ -56,7 +56,7 @@ describe("inspectAccess", () => {
         status: "ok",
         assignments: [{ id: "a", principalId: "sara", roleName: "finance", scope: { kind: "organization", id: "acme" }, expiresAt: undefined }],
         directEntries: [{ id: "d", principalId: "sara", action: "invoice:read", effect: "grant", scope: { kind: "global" }, restrictions: undefined }],
-        roleDefinitions: [{ name: "finance", actions: [{ action: "invoice:approve", scope: undefined, startsAt: undefined, restrictions: undefined, schedule: { timezone: "UTC", weeks: [], dates: undefined } }] }],
+        roleDefinitions: [{ name: "finance", actions: [{ action: "invoice:approve", scope: undefined, startsAt: undefined, restrictions: undefined, schedule: { timezone: "UTC", weeks: undefined, dates: [{ date: "2025-01-01", times: [] }] } }] }],
       } as never;
     } }), { principalId: "sara", orgId: "acme" });
     expect(result.status).toBe("ok");
@@ -64,6 +64,7 @@ describe("inspectAccess", () => {
     expect(result.report.roleAssignments[0]).not.toHaveProperty("expiresAt");
     expect(result.report.roleAssignments[0]?.actions[0]).not.toHaveProperty("startsAt");
     expect(result.report.directAllows[0]).not.toHaveProperty("restrictions");
+    expect(result.report.roleAssignments[0]?.actions[0]?.schedule).toEqual({ timezone: "UTC", dates: [{ date: "2025-01-01", times: [] }] });
 
     const codeOwned = await inspectAccess(adapter({
       roleDefinitions: { kind: "code", definitions: [{ name: "finance", actions: [{ action: "invoice:approve", expiresAt: undefined }] }] },
@@ -158,6 +159,109 @@ describe("inspectAccess", () => {
       return { status: "ok", assignments: [{ id: "a-outside", principalId: "sara", roleName: "missing", scope: { kind: "organization", id: "beta" } }], directEntries: [], roleDefinitions: [] };
     } });
     expect(await inspectAccess(missingOutOfScopeRole, { principalId: "sara", orgId: "acme" })).toEqual({ status: "ok", report: { roleAssignments: [], directAllows: [], directDenies: [] } });
+  });
+
+  it("checks assignment identity only among applicable organizations", async () => {
+    const foreignAndApplicable = adapter({ async read() {
+      return { status: "ok", assignments: [
+        { id: "shared", principalId: "sara", roleName: "missing-foreign-role", scope: { kind: "organization", id: "beta" } },
+        { id: "shared", principalId: "sara", roleName: "finance", scope: { kind: "organization", id: "acme" } },
+      ], directEntries: [], roleDefinitions: definitions };
+    } });
+    const scoped = await inspectAccess(foreignAndApplicable, { principalId: "sara", orgId: "acme" });
+    expect(scoped).toMatchObject({ status: "ok", report: { roleAssignments: [{ id: "shared", roleName: "finance" }] } });
+
+    const applicableDuplicates = adapter({ async read() {
+      return { status: "ok", assignments: [
+        { id: "same", principalId: "sara", roleName: "finance", scope: { kind: "organization", id: "acme" } },
+        { id: "same", principalId: "sara", roleName: "finance", scope: { kind: "organization", id: "acme" } },
+      ], directEntries: [], roleDefinitions: definitions };
+    } });
+    await expect(inspectAccess(applicableDuplicates, { principalId: "sara", orgId: "acme" })).rejects.toThrow(/duplicate assignment identity/i);
+  });
+
+  it("rejects malformed foreign rows and rows for another principal", async () => {
+    const malformedForeignAssignment = adapter({ async read() {
+      return { status: "ok", assignments: [{ id: "a", principalId: "sara", roleName: "finance", scope: { kind: "organization", id: "beta" }, startsAt: "not-a-date" }], directEntries: [], roleDefinitions: definitions } as never;
+    } });
+    await expect(inspectAccess(malformedForeignAssignment, { principalId: "sara", orgId: "acme" })).rejects.toThrow(/contract violation/i);
+
+    const malformedForeignEntry = adapter({ async read() {
+      return { status: "ok", assignments: [], directEntries: [{ id: "d", principalId: "sara", action: "invoice:read", effect: "invalid", scope: { kind: "organization", id: "beta" } }], roleDefinitions: [] } as never;
+    } });
+    await expect(inspectAccess(malformedForeignEntry, { principalId: "sara", orgId: "acme" })).rejects.toThrow(/contract violation/i);
+
+    const foreignPrincipalAssignment = adapter({ async read() {
+      return { status: "ok", assignments: [{ id: "a", principalId: "other", roleName: "finance", scope: { kind: "organization", id: "beta" } }], directEntries: [], roleDefinitions: definitions };
+    } });
+    await expect(inspectAccess(foreignPrincipalAssignment, { principalId: "sara", orgId: "acme" })).rejects.toThrow(/another principal/i);
+
+    const foreignPrincipalEntry = adapter({ async read() {
+      return { status: "ok", assignments: [], directEntries: [{ id: "d", principalId: "other", action: "invoice:read", effect: "grant", scope: { kind: "organization", id: "beta" } }], roleDefinitions: [] };
+    } });
+    await expect(inspectAccess(foreignPrincipalEntry, { principalId: "sara", orgId: "acme" })).rejects.toThrow(/another principal/i);
+  });
+
+  it("copies role-action restrictions and schedules safely under both authorities", async () => {
+    for (const authority of ["stored", "code"] as const) {
+      const restrictions = { resource: { labels: ["invoice"] } };
+      const dates = [{ date: "2025-01-01", times: [{ start: "09:00", end: "17:00" }] }];
+      const definition = { name: "finance", actions: [{
+        action: "invoice:approve",
+        restrictions,
+        schedule: { timezone: "UTC", weeks: undefined, dates },
+      }] };
+      const source = adapter({
+        roleDefinitions: authority === "code" ? { kind: "code", definitions: [definition] } : { kind: "stored" },
+        async read() {
+          return {
+            status: "ok",
+            assignments: [{ id: "a", principalId: "sara", roleName: "finance", scope: { kind: "organization", id: "acme" } }],
+            directEntries: [],
+            ...(authority === "stored" ? { roleDefinitions: [definition] } : {}),
+          } as never;
+        },
+      });
+      const result = await inspectAccess(source, { principalId: "sara", orgId: "acme" });
+      if (result.status !== "ok") throw new Error(`expected ${authority} definitions to succeed`);
+      const action = result.report.roleAssignments[0]?.actions[0];
+      expect(action?.restrictions).toEqual({ resource: { labels: ["invoice"] } });
+      expect(action?.restrictions).not.toBe(restrictions);
+      expect(action?.schedule).toEqual({ timezone: "UTC", dates: [{ date: "2025-01-01", times: [{ start: "09:00", end: "17:00" }] }] });
+      expect(action?.schedule).not.toBe(definition.actions[0]?.schedule);
+      expect(Object.isFrozen(action?.restrictions)).toBe(true);
+      expect(Object.isFrozen(action?.restrictions?.resource)).toBe(true);
+      expect(Object.isFrozen(action?.schedule)).toBe(true);
+      expect(Object.isFrozen(action?.schedule?.dates)).toBe(true);
+      restrictions.resource.labels[0] = "changed";
+      dates[0]!.date = "2025-01-02";
+      expect(action?.restrictions).toEqual({ resource: { labels: ["invoice"] } });
+      expect(action?.schedule?.dates?.[0]?.date).toBe("2025-01-01");
+    }
+  });
+
+  it("rejects unknown role actions and duplicate catalog entries", async () => {
+    for (const authority of ["stored", "code"] as const) {
+      const definition = { name: "finance", actions: [{ action: "invoice:archive" }] };
+      const unknownRoleAction = adapter({
+        roleDefinitions: authority === "code" ? { kind: "code", definitions: [definition] } : { kind: "stored" },
+        async read() {
+          return { status: "ok", assignments: [], directEntries: [], ...(authority === "stored" ? { roleDefinitions: [definition] } : {}) } as never;
+        },
+      });
+      await expect(inspectAccess(unknownRoleAction, { principalId: "sara", orgId: "acme" })).rejects.toThrow(/unknown action invoice:archive/i);
+    }
+
+    let duplicateCatalogRead = false;
+    const duplicateCatalog = adapter({
+      actionCatalog: ["invoice:approve", "invoice:approve"] as never,
+      async read() {
+        duplicateCatalogRead = true;
+        return { status: "ok", assignments: [], directEntries: [], roleDefinitions: [] };
+      },
+    });
+    await expect(inspectAccess(duplicateCatalog, { principalId: "sara", orgId: "acme" })).rejects.toThrow(/action catalog is invalid/i);
+    expect(duplicateCatalogRead).toBe(false);
   });
 
   it("ignores foreign catalog references and IDs when collecting applicable direct records", async () => {
