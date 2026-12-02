@@ -56,7 +56,7 @@ describe("inspectAccess", () => {
         status: "ok",
         assignments: [{ id: "a", principalId: "sara", roleName: "finance", scope: { kind: "organization", id: "acme" }, expiresAt: undefined }],
         directEntries: [{ id: "d", principalId: "sara", action: "invoice:read", effect: "grant", scope: { kind: "global" }, restrictions: undefined }],
-        roleDefinitions: [{ name: "finance", actions: [{ action: "invoice:approve", scope: undefined, startsAt: undefined, restrictions: undefined }] }],
+        roleDefinitions: [{ name: "finance", actions: [{ action: "invoice:approve", scope: undefined, startsAt: undefined, restrictions: undefined, schedule: { timezone: "UTC", weeks: [], dates: undefined } }] }],
       } as never;
     } }), { principalId: "sara", orgId: "acme" });
     expect(result.status).toBe("ok");
@@ -157,7 +157,17 @@ describe("inspectAccess", () => {
     const missingOutOfScopeRole = adapter({ async read() {
       return { status: "ok", assignments: [{ id: "a-outside", principalId: "sara", roleName: "missing", scope: { kind: "organization", id: "beta" } }], directEntries: [], roleDefinitions: [] };
     } });
-    await expect(inspectAccess(missingOutOfScopeRole, { principalId: "sara", orgId: "acme" })).rejects.toThrow(/missing role definition/i);
+    expect(await inspectAccess(missingOutOfScopeRole, { principalId: "sara", orgId: "acme" })).toEqual({ status: "ok", report: { roleAssignments: [], directAllows: [], directDenies: [] } });
+  });
+
+  it("ignores foreign catalog references and IDs when collecting applicable direct records", async () => {
+    const source = adapter({ async read() {
+      return { status: "ok", assignments: [], roleDefinitions: [], directEntries: [
+        { id: "shared", principalId: "sara", action: "other-action", effect: "deny", scope: { kind: "organization", id: "beta" } },
+        { id: "shared", principalId: "sara", action: "invoice:read", effect: "grant", scope: { kind: "global" } },
+      ] } as never;
+    } });
+    expect(await inspectAccess(source, { principalId: "sara", orgId: "acme" })).toMatchObject({ status: "ok", report: { directAllows: [{ id: "shared" }], directDenies: [] } });
   });
 
   it("copies nested restrictions as frozen safe data and rejects invalid shapes without getters", async () => {

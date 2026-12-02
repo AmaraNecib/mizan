@@ -126,8 +126,13 @@ interface CopyPolicy {
   readonly arrayItem?: CopyPolicy;
 }
 
+const INSPECTION_ROW_COPY_POLICY: CopyPolicy = {
+  optionalFields: ["startsAt", "expiresAt", "schedule", "restrictions"],
+  properties: { schedule: { optionalFields: ["weeks", "dates"] } },
+};
 const INSPECTION_ACTION_COPY_POLICY: CopyPolicy = {
   optionalFields: ["scope", "startsAt", "expiresAt", "schedule", "restrictions"],
+  properties: INSPECTION_ROW_COPY_POLICY.properties,
 };
 const INSPECTION_DEFINITIONS_COPY_POLICY: CopyPolicy = {
   arrayItem: { properties: { actions: { arrayItem: INSPECTION_ACTION_COPY_POLICY } } },
@@ -137,8 +142,8 @@ const CODE_ROLE_AUTHORITY_COPY_POLICY: CopyPolicy = {
 };
 const ACCESS_INSPECTION_RESULT_COPY_POLICY: CopyPolicy = {
   properties: {
-    assignments: { arrayItem: { optionalFields: ["startsAt", "expiresAt", "schedule", "restrictions"] } },
-    directEntries: { arrayItem: { optionalFields: ["startsAt", "expiresAt", "schedule", "restrictions"] } },
+    assignments: { arrayItem: INSPECTION_ROW_COPY_POLICY },
+    directEntries: { arrayItem: INSPECTION_ROW_COPY_POLICY },
     roleDefinitions: INSPECTION_DEFINITIONS_COPY_POLICY,
   },
 };
@@ -467,11 +472,11 @@ export async function inspectAccess<Action extends string, OrganizationField ext
   const seenAssignmentIds = new Set<string>();
   for (const assignment of assignmentRows) {
     if (assignment.principalId !== principalId) contractFault("adapter returned an assignment for another principal");
+    if (!applicable(assignment.scope, organizationId)) continue;
     if (seenAssignmentIds.has(assignment.id)) contractFault(`duplicate assignment identity ${assignment.id}`);
     seenAssignmentIds.add(assignment.id);
     const role = definitionByName.get(assignment.roleName);
     if (!role) contractFault(`missing role definition for ${assignment.roleName}`);
-    if (!applicable(assignment.scope, organizationId)) continue;
     const actions = role.applicableActions;
     accountReportArrayItem(inspectionBudget, "role assignments");
     assignments.push(copyInspectionAssignment(assignment, actions, inspectionBudget));
@@ -482,10 +487,10 @@ export async function inspectAccess<Action extends string, OrganizationField ext
   const seenEntryIds = new Set<string>();
   for (const entry of directEntries) {
     if (entry.principalId !== principalId) contractFault("adapter returned a direct entry for another principal");
+    if (!applicable(entry.scope, organizationId)) continue;
     if (seenEntryIds.has(entry.id)) contractFault(`duplicate direct-entry identity ${entry.id}`);
     if (!actions.has(entry.action)) contractFault(`unknown direct action ${entry.action}`);
     seenEntryIds.add(entry.id);
-    if (!applicable(entry.scope, organizationId)) continue;
     const target = entry.effect === "grant" ? directAllows : directDenies;
     accountReportArrayItem(inspectionBudget, entry.effect === "grant" ? "direct allows" : "direct denies");
     target.push(copyInspectionEntry(entry, inspectionBudget));
