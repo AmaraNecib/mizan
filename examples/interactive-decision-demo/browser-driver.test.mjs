@@ -135,6 +135,29 @@ test("close force-kills a stuck child and retains its live profile", async () =>
   expect(settled).toBe(true);
 });
 
+test("shutdown shares one deadline across Browser.close and child termination", async () => {
+  const timers = manualTimers();
+  const calls = [];
+  const closing = closeBrowser(
+    { send: () => new Promise(() => {}), close: () => calls.push("socket") },
+    { exitCode: null, exited: new Promise(() => {}), kill: () => calls.push("kill") },
+    { stop: () => calls.push("server") },
+    "profile",
+    async path => calls.push(`remove:${path}`),
+    { timeoutMs: 6, timers },
+  );
+  await flushMicrotasks();
+  timers.fireNext();
+  await flushMicrotasks();
+  timers.fireNext();
+  await flushMicrotasks();
+  timers.fireNext();
+  const error = await closing.catch(failure => failure);
+  expect(error.errors.some(item => item.message === "Chromium shutdown timed out during Browser.close")).toBe(true);
+  expect(timers.now()).toBe(6);
+  expect(calls).toEqual(["socket", "kill", "server"]);
+});
+
 test("startup deadline bounds a stalled DevTools port-file discovery", async () => {
   const calls = [];
   const timers = manualTimers();
@@ -328,6 +351,49 @@ test("page wait applies one timeout to all DevTools polls", async () => {
   await flushMicrotasks();
   timers.fireNext();
   await expect(waiting).rejects.toThrow("Browser condition timed out: false");
+  await driver.close();
+});
+
+test("page open shares one deadline and names the stalled lifecycle stage", async () => {
+  const timers = manualTimers();
+  const browser = {
+    async send(method) {
+      if (method === "Target.createBrowserContext") return { browserContextId: "context" };
+      if (method === "Target.createTarget") return { targetId: "target" };
+      return {};
+    },
+    close: () => {},
+  };
+  const client = {
+    errors: [],
+    send(method, params) {
+      if (method === "Page.navigate") return timers.sleep(3);
+      if (method === "Runtime.evaluate" && params.expression.includes("document.fonts.ready")) return new Promise(() => {});
+      if (method === "Runtime.evaluate") return Promise.resolve({ result: { value: true } });
+      return Promise.resolve({});
+    },
+    close: () => {},
+  };
+  const driver = await startBrowser({
+    executable: "fake-chromium",
+    serve: () => ({ url: new URL("http://127.0.0.1:3000"), stop: () => {} }),
+    createProfile: () => "profile",
+    spawn: () => ({ exitCode: 0, exited: Promise.resolve(0) }),
+    readDebugPort: async () => "9222\\n/devtools/browser/test",
+    fetchVersion: async () => ({ webSocketDebuggerUrl: "ws://browser" }),
+    fetchTargets: async () => [{ id: "target", webSocketDebuggerUrl: "ws://page" }],
+    connect: async url => url === "ws://browser" ? browser : client,
+    remove: async () => {},
+    startupTimeoutMs: 5,
+    timers,
+  });
+  const page = await driver.page();
+  const opening = page.open({ timeoutMs: 5 });
+  await flushMicrotasks();
+  expect(timers.now()).toBe(3);
+  timers.fireNext();
+  await expect(opening).rejects.toThrow("Browser page open timed out during font readiness");
+  await page.close();
   await driver.close();
 });
 
