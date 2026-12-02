@@ -65,6 +65,15 @@ describe("inspectAccess", () => {
     expect(result.report.roleAssignments[0]?.actions[0]).not.toHaveProperty("startsAt");
     expect(result.report.directAllows[0]).not.toHaveProperty("restrictions");
 
+    const codeOwned = await inspectAccess(adapter({
+      roleDefinitions: { kind: "code", definitions: [{ name: "finance", actions: [{ action: "invoice:approve", expiresAt: undefined }] }] },
+      async read() {
+        return { status: "ok", assignments: [{ id: "code-a", principalId: "sara", roleName: "finance", scope: { kind: "organization", id: "acme" } }], directEntries: [] };
+      },
+    }), { principalId: "sara", orgId: "acme" });
+    expect(codeOwned).toMatchObject({ status: "ok", report: { roleAssignments: [{ id: "code-a", actions: [{ action: "invoice:approve" }] }] } });
+    if (codeOwned.status === "ok") expect(codeOwned.report.roleAssignments[0]?.actions[0]).not.toHaveProperty("expiresAt");
+
     const invalidRestriction = adapter({ async read() {
       return { status: "ok", assignments: [], directEntries: [{
         id: "d", principalId: "sara", action: "invoice:read", effect: "grant", scope: { kind: "global" }, restrictions: { note: undefined },
