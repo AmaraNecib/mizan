@@ -182,8 +182,22 @@ test("shutdown shares one deadline across Browser.close and child termination", 
   timers.fireNext();
   const error = await closing.catch(failure => failure);
   expect(error.errors.some(item => item.message === "Chromium shutdown timed out during Browser.close")).toBe(true);
-  expect(timers.now()).toBe(6);
+  expect(timers.now()).toBeLessThanOrEqual(6);
   expect(calls).toEqual(["socket", "kill", "server"]);
+});
+
+test("shutdown does not start asynchronous cleanup after its deadline", async () => {
+  const timers = manualTimers();
+  const calls = [];
+  await expect(closeBrowser(
+    null,
+    null,
+    { stop: () => { calls.push("server"); return Promise.reject(new Error("late cleanup failure")); } },
+    null,
+    async () => {},
+    { timeoutMs: 0, timers },
+  )).rejects.toThrow("Chromium shutdown deadline expired before server stop");
+  expect(calls).toEqual([]);
 });
 
 test("startup deadline bounds a stalled DevTools port-file discovery", async () => {

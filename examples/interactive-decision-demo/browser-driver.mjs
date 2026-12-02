@@ -149,35 +149,34 @@ export async function reloadDocument(client, { timeoutMs = DEFAULT_TIMEOUT_MS, p
 export async function closeBrowser(browser, child, server, directory, remove = removeProfile, { timeoutMs = DEFAULT_TIMEOUT_MS, timers = systemTimers } = {}) {
   const errors = [];
   const deadline = timers.now() + timeoutMs;
+  const cleanupReserveMs = Math.max(1, Math.floor(timeoutMs / 10));
   const remaining = () => Math.max(0, deadline - timers.now());
+  const remainingForProcess = () => Math.max(0, remaining() - cleanupReserveMs);
   const attempt = async (cleanup) => {
     try { await cleanup(); }
     catch (error) { errors.push(error); }
   };
   const bounded = (stage, operation, budget = remaining()) => {
-    const pending = operation();
-    if (budget <= 0) {
-      return pending && typeof pending.then === "function"
-        ? Promise.reject(new Error(`Chromium shutdown deadline expired before ${stage}`))
-        : Promise.resolve(pending);
+    if (budget <= 0 || remaining() <= 0) {
+      return Promise.reject(new Error(`Chromium shutdown deadline expired before ${stage}`));
     }
-    return withTimeout(pending, Math.min(budget, remaining()), `Chromium shutdown timed out during ${stage}`, timers);
+    return withTimeout(operation(), Math.min(budget, remaining()), `Chromium shutdown timed out during ${stage}`, timers);
   };
 
   if (browser) {
-    const closeBudget = Math.min(10_000, Math.ceil(timeoutMs * 2 / 3), remaining());
+    const closeBudget = Math.min(10_000, Math.ceil(timeoutMs * 2 / 3), remainingForProcess());
     await attempt(() => bounded("Browser.close", () => browser.send("Browser.close", {}, { timeoutMs: closeBudget, timers }), closeBudget));
     await attempt(() => browser.close());
   }
   let processStopped = !child || child.exitCode !== null;
   if (child && !processStopped) {
-    const gracefulExitBudget = Math.ceil(remaining() / 2);
+    const gracefulExitBudget = Math.ceil(remainingForProcess() / 2);
     try { processStopped = await waitFor(child.exited, gracefulExitBudget, timers); }
     catch (error) { errors.push(error); }
     processStopped ||= child.exitCode !== null;
     if (!processStopped) {
       await attempt(() => child.kill("SIGKILL"));
-      try { processStopped = await waitFor(child.exited, remaining(), timers); }
+      try { processStopped = await waitFor(child.exited, remainingForProcess(), timers); }
       catch (error) { errors.push(error); }
       processStopped ||= child.exitCode !== null;
       if (!processStopped) errors.push(new Error(`Chromium did not exit after forced termination; profile retained at ${directory}`));
