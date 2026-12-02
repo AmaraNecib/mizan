@@ -68,8 +68,8 @@ export interface AccessInspectionAdapter<Action extends string, OrganizationFiel
   /**
    * Return `unavailable` for expected store/read failures. Unexpected exceptions
    * (including adapter implementation bugs) reject and propagate to the caller.
-   * Successful inspection data has a 10,000-item limit per array and shared limits
-   * of 100,000 nodes, 100,000 entries, 1,000,000 text units and 40 traversal levels.
+   * The input snapshot and generated report share a 10,000-item limit per array
+   * and limits of 100,000 nodes, 100,000 entries, 1,000,000 text units and 40 traversal levels.
    * Restriction values must also be finite JSON-like data; accessors, symbols, custom
    * prototypes, cycles and values exceeding their 32-level, 10,000-node, 10,000-entry
    * or 100,000-text-unit budget are contract faults.
@@ -294,18 +294,6 @@ function copyInspectionData<Value>(value: unknown, budget: CopyBudget, label: st
   return copy as Value;
 }
 
-function copyValidatedData<Value>(value: unknown, label: string): Value {
-  const copy = copySafeData(value);
-  if (copy === undefined) contractFault(`validated ${label} could not be safely copied`);
-  return copy as Value;
-}
-
-function copyValidatedRestrictions(value: unknown): Readonly<Record<string, unknown>> {
-  const copy = copiedRestrictions(value);
-  if (!copy) contractFault("validated restrictions could not be safely copied");
-  return copy;
-}
-
 function validateActionFields<Action extends string>(value: unknown): value is InspectionAction<Action> {
   const action = dataRecord(value, ["id", "principalId", "action", "effect", "scope", "startsAt", "expiresAt", "schedule", "restrictions"]);
   return action !== undefined && typeof action.action === "string" && action.action.length > 0 &&
@@ -337,35 +325,32 @@ function validateAssignment(value: unknown): value is InspectionRoleAssignment {
     (assignment.restrictions === undefined || copiedRestrictions(assignment.restrictions) !== undefined);
 }
 
-function copyInspectionAction<Action extends string>(action: InspectionAction<Action>): InspectionAction<Action> {
-  return Object.freeze({
-    ...action,
-    ...(action.scope === undefined ? {} : { scope: copyValidatedData<InspectionScope>(action.scope, "action scope") }),
-    ...(action.schedule === undefined ? {} : { schedule: copyValidatedData<RecurringSchedule>(action.schedule, "action schedule") }),
-    ...(action.restrictions === undefined ? {} : { restrictions: copyValidatedRestrictions(action.restrictions) }),
-  });
+function accountReportEnvelope(budget: CopyBudget): void {
+  const keys = ["status", "report", "roleAssignments", "directAllows", "directDenies"];
+  const text = keys.reduce((total, key) => total + key.length, 0);
+  if (budget.nodes + 5 > budget.maxNodes || budget.entries + keys.length > budget.maxEntries || budget.text + text > budget.maxText) {
+    contractFault("inspection report exceeds output limits");
+  }
+  budget.nodes += 5;
+  budget.entries += keys.length;
+  budget.text += text;
+}
+
+function accountReportArrayItem(budget: CopyBudget, label: string): void {
+  if (budget.entries + 1 > budget.maxEntries) contractFault(`${label} exceeds inspection report limits`);
+  budget.entries += 1;
 }
 
 function copyInspectionAssignment<Action extends string>(
   assignment: InspectionRoleAssignment,
   actions: readonly InspectionAction<Action>[],
+  budget: CopyBudget,
 ): InspectionRoleAssignmentReport<Action> {
-  return Object.freeze({
-    ...assignment,
-    scope: copyValidatedData<InspectionScope>(assignment.scope, "assignment scope"),
-    ...(assignment.schedule === undefined ? {} : { schedule: copyValidatedData<RecurringSchedule>(assignment.schedule, "assignment schedule") }),
-    ...(assignment.restrictions === undefined ? {} : { restrictions: copyValidatedRestrictions(assignment.restrictions) }),
-    actions: Object.freeze([...actions]),
-  });
+  return copyInspectionData<InspectionRoleAssignmentReport<Action>>({ ...assignment, actions }, budget, "assignment report");
 }
 
-function copyInspectionEntry<Action extends string>(entry: InspectionDirectEntry<Action>): InspectionDirectEntry<Action> {
-  return Object.freeze({
-    ...entry,
-    scope: copyValidatedData<InspectionScope>(entry.scope, "direct-entry scope"),
-    ...(entry.schedule === undefined ? {} : { schedule: copyValidatedData<RecurringSchedule>(entry.schedule, "direct-entry schedule") }),
-    ...(entry.restrictions === undefined ? {} : { restrictions: copyValidatedRestrictions(entry.restrictions) }),
-  });
+function copyInspectionEntry<Action extends string>(entry: InspectionDirectEntry<Action>, budget: CopyBudget): InspectionDirectEntry<Action> {
+  return copyInspectionData<InspectionDirectEntry<Action>>(entry, budget, "direct-entry report");
 }
 
 function validateEntry<Action extends string>(value: unknown): value is InspectionDirectEntry<Action> {
@@ -442,6 +427,7 @@ export async function inspectAccess<Action extends string, OrganizationField ext
   }
 
   const organizationId = query[adapter.organizationField];
+  accountReportEnvelope(inspectionBudget);
   const assignments: InspectionRoleAssignmentReport<Action>[] = [];
   const seenAssignmentIds = new Set<string>();
   for (const assignment of assignmentRows) {
@@ -454,8 +440,9 @@ export async function inspectAccess<Action extends string, OrganizationField ext
     const actions = definition.actions.filter((action) => {
       const scope = action.scope;
       return scope === undefined || applicable(scope, organizationId);
-    }).map(copyInspectionAction);
-    assignments.push(copyInspectionAssignment(assignment, actions));
+    });
+    accountReportArrayItem(inspectionBudget, "role assignments");
+    assignments.push(copyInspectionAssignment(assignment, actions, inspectionBudget));
   }
 
   const directAllows: InspectionDirectEntry<Action>[] = [];
@@ -467,7 +454,9 @@ export async function inspectAccess<Action extends string, OrganizationField ext
     if (!actions.has(entry.action)) contractFault(`unknown direct action ${entry.action}`);
     seenEntryIds.add(entry.id);
     if (!applicable(entry.scope, organizationId)) continue;
-    (entry.effect === "grant" ? directAllows : directDenies).push(copyInspectionEntry(entry));
+    const target = entry.effect === "grant" ? directAllows : directDenies;
+    accountReportArrayItem(inspectionBudget, entry.effect === "grant" ? "direct allows" : "direct denies");
+    target.push(copyInspectionEntry(entry, inspectionBudget));
   }
 
   return Object.freeze({ status: "ok", report: Object.freeze({

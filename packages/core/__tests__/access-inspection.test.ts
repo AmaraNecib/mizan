@@ -157,6 +157,36 @@ describe("inspectAccess", () => {
     await expect(inspectAccess(oversizedCatalog, { principalId: "sara", orgId: "acme" })).rejects.toThrow(/contract violation/i);
     expect(oversizedCatalogRead).toBe(false);
 
+    const oversizedAssignments = Array.from({ length: 10_001 }, (_, index) => ({
+      id: `a${index}`, principalId: "sara", roleName: "role", scope: { kind: "global" as const },
+    }));
+    await expect(inspectAccess(adapter({ async read() {
+      return { status: "ok", assignments: oversizedAssignments, directEntries: [], roleDefinitions: [] };
+    } }), { principalId: "sara", orgId: "acme" })).rejects.toThrow(/contract violation/i);
+
+    const oversizedEntries = Array.from({ length: 10_001 }, (_, index) => ({
+      id: `d${index}`, principalId: "sara", action: "invoice:read", effect: "grant" as const, scope: { kind: "global" as const },
+    }));
+    await expect(inspectAccess(adapter({ async read() {
+      return { status: "ok", assignments: [], directEntries: oversizedEntries, roleDefinitions: [] };
+    } }), { principalId: "sara", orgId: "acme" })).rejects.toThrow(/contract violation/i);
+
+    const oversizedDefinitions = Array.from({ length: 10_001 }, (_, index) => ({ name: `role-${index}`, actions: [] }));
+    await expect(inspectAccess(adapter({ async read() {
+      return { status: "ok", assignments: [], directEntries: [], roleDefinitions: oversizedDefinitions };
+    } }), { principalId: "sara", orgId: "acme" })).rejects.toThrow(/contract violation/i);
+
+    const mixedRestriction = (properties: number) => Object.assign(
+      { flags: new Array(5_000).fill(true) },
+      Object.fromEntries(Array.from({ length: properties }, (_, index) => [`key-${index}`, true])),
+    );
+    expect((await inspectAccess(adapter({ async read() {
+      return { status: "ok", assignments: [], directEntries: [{ id: "d", principalId: "sara", action: "invoice:read", effect: "grant", scope: { kind: "global" }, restrictions: mixedRestriction(4_999) }], roleDefinitions: [] };
+    } }), { principalId: "sara", orgId: "acme" })).status).toBe("ok");
+    await expect(inspectAccess(adapter({ async read() {
+      return { status: "ok", assignments: [], directEntries: [{ id: "d", principalId: "sara", action: "invoice:read", effect: "grant", scope: { kind: "global" }, restrictions: mixedRestriction(5_000) }], roleDefinitions: [] };
+    } }), { principalId: "sara", orgId: "acme" })).rejects.toThrow(/contract violation/i);
+
     const largeRestriction = () => Object.assign(
       { flags: new Array(4_000).fill(true) },
       Object.fromEntries(Array.from({ length: 5_000 }, (_, index) => [`key-${index}`, true])),
@@ -177,6 +207,17 @@ describe("inspectAccess", () => {
       }], roleDefinitions: [] } as never;
     } });
     await expect(inspectAccess(oversizedSchedule, { principalId: "sara", orgId: "acme" })).rejects.toThrow(/contract violation/i);
+
+    const repeatedActions = Array.from({ length: 100 }, (_, index) => `action-${index}`);
+    const repeatedAssignments = Array.from({ length: 1_000 }, (_, index) => ({
+      id: `a${index}`, principalId: "sara", roleName: "large", scope: { kind: "global" as const },
+    }));
+    const expandedReport = adapter({
+      actionCatalog: repeatedActions as never,
+      roleDefinitions: { kind: "code", definitions: [{ name: "large", actions: repeatedActions.map((action) => ({ action })) }] } as never,
+      async read() { return { status: "ok", assignments: repeatedAssignments, directEntries: [] }; },
+    });
+    await expect(inspectAccess(expandedReport, { principalId: "sara", orgId: "acme" })).rejects.toThrow(/contract violation/i);
   });
 
   it("rejects inverted validity bounds and year 0000", async () => {
