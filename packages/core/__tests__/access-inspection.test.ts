@@ -50,6 +50,24 @@ describe("inspectAccess", () => {
     expect(report.report.directAllows).not.toContainEqual(expect.objectContaining({ id: "d2" }));
   });
 
+  it("keeps global role actions visible for every requested organization", async () => {
+    const inspectFor = (orgId: string) => inspectAccess(adapter({ async read() {
+      return { status: "ok", assignments: [{ id: "a", principalId: "sara", roleName: "finance", scope: { kind: "global" } }], directEntries: [], roleDefinitions: [{
+        name: "finance",
+        actions: [
+          { action: "invoice:approve", scope: { kind: "global" } },
+          { action: "invoice:read", scope: { kind: "organization", id: "beta" } },
+        ],
+      }] };
+    } }), { principalId: "sara", orgId });
+
+    const acme = await inspectFor("acme");
+    const beta = await inspectFor("beta");
+    if (acme.status !== "ok" || beta.status !== "ok") throw new Error("expected successful reports");
+    expect(acme.report.roleAssignments[0]?.actions.map((action) => action.action)).toEqual(["invoice:approve"]);
+    expect(beta.report.roleAssignments[0]?.actions.map((action) => action.action)).toEqual(["invoice:approve", "invoice:read"]);
+  });
+
   it("returns all arrays for role-only, direct-only, and empty views", async () => {
     const roleOnly = await inspectAccess(adapter({ async read() {
       return { status: "ok", assignments: [{ id: "a", principalId: "sara", roleName: "finance", scope: { kind: "organization", id: "acme" } }], directEntries: [], roleDefinitions: definitions };
