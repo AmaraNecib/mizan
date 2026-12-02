@@ -105,6 +105,7 @@ function dataRecord(value: unknown, allowed: readonly string[]): Record<string, 
 function dataArray(value: unknown): unknown[] | undefined {
   if (!Array.isArray(value)) return undefined;
   try {
+    if (Object.getPrototypeOf(value) !== Array.prototype) return undefined;
     const lengthDescriptor = Object.getOwnPropertyDescriptor(value, "length");
     const length = lengthDescriptor?.value;
     if (!Number.isSafeInteger(length) || length < 0) return undefined;
@@ -208,6 +209,7 @@ function validBounds(record: Record<string, unknown>): boolean {
 }
 
 function copySafeData(value: unknown, depth = 0, budget = { nodes: 0, entries: 0, text: 0 }, ancestors = new Set<object>()): unknown {
+  if (depth > 32) return undefined;
   if (typeof value === "string") {
     budget.text += value.length;
     return budget.text <= 100_000 ? value : undefined;
@@ -242,6 +244,8 @@ function copySafeData(value: unknown, depth = 0, budget = { nodes: 0, entries: 0
     const copy: Record<string, unknown> = Object.create(null);
     for (const key of keys) {
       if (typeof key !== "string") return undefined;
+      budget.text += key.length;
+      if (budget.text > 100_000) return undefined;
       const descriptor = Object.getOwnPropertyDescriptor(value, key);
       if (!descriptor || !("value" in descriptor) || !descriptor.enumerable) return undefined;
       const item = copySafeData(descriptor.value, depth + 1, budget, ancestors);
@@ -260,6 +264,18 @@ function copiedRestrictions(value: unknown): Readonly<Record<string, unknown>> |
   if (value === undefined) return undefined;
   const copy = copySafeData(value);
   return copy !== null && typeof copy === "object" && !Array.isArray(copy) ? copy as Readonly<Record<string, unknown>> : undefined;
+}
+
+function copyValidatedData<Value>(value: unknown, label: string): Value {
+  const copy = copySafeData(value);
+  if (copy === undefined) contractFault(`validated ${label} could not be safely copied`);
+  return copy as Value;
+}
+
+function copyValidatedRestrictions(value: unknown): Readonly<Record<string, unknown>> {
+  const copy = copiedRestrictions(value);
+  if (!copy) contractFault("validated restrictions could not be safely copied");
+  return copy;
 }
 
 function validateActionFields<Action extends string>(value: unknown): value is InspectionAction<Action> {
@@ -296,9 +312,9 @@ function validateAssignment(value: unknown): value is InspectionRoleAssignment {
 function copyInspectionAction<Action extends string>(action: InspectionAction<Action>): InspectionAction<Action> {
   return Object.freeze({
     ...action,
-    ...(action.scope === undefined ? {} : { scope: copySafeData(action.scope) as InspectionScope }),
-    ...(action.schedule === undefined ? {} : { schedule: copySafeData(action.schedule) as RecurringSchedule }),
-    ...(action.restrictions === undefined ? {} : { restrictions: copiedRestrictions(action.restrictions) }),
+    ...(action.scope === undefined ? {} : { scope: copyValidatedData<InspectionScope>(action.scope, "action scope") }),
+    ...(action.schedule === undefined ? {} : { schedule: copyValidatedData<RecurringSchedule>(action.schedule, "action schedule") }),
+    ...(action.restrictions === undefined ? {} : { restrictions: copyValidatedRestrictions(action.restrictions) }),
   });
 }
 
@@ -308,9 +324,9 @@ function copyInspectionAssignment<Action extends string>(
 ): InspectionRoleAssignmentReport<Action> {
   return Object.freeze({
     ...assignment,
-    scope: copySafeData(assignment.scope) as InspectionScope,
-    ...(assignment.schedule === undefined ? {} : { schedule: copySafeData(assignment.schedule) as RecurringSchedule }),
-    ...(assignment.restrictions === undefined ? {} : { restrictions: copiedRestrictions(assignment.restrictions) }),
+    scope: copyValidatedData<InspectionScope>(assignment.scope, "assignment scope"),
+    ...(assignment.schedule === undefined ? {} : { schedule: copyValidatedData<RecurringSchedule>(assignment.schedule, "assignment schedule") }),
+    ...(assignment.restrictions === undefined ? {} : { restrictions: copyValidatedRestrictions(assignment.restrictions) }),
     actions: Object.freeze([...actions]),
   });
 }
@@ -318,9 +334,9 @@ function copyInspectionAssignment<Action extends string>(
 function copyInspectionEntry<Action extends string>(entry: InspectionDirectEntry<Action>): InspectionDirectEntry<Action> {
   return Object.freeze({
     ...entry,
-    scope: copySafeData(entry.scope) as InspectionScope,
-    ...(entry.schedule === undefined ? {} : { schedule: copySafeData(entry.schedule) as RecurringSchedule }),
-    ...(entry.restrictions === undefined ? {} : { restrictions: copiedRestrictions(entry.restrictions) }),
+    scope: copyValidatedData<InspectionScope>(entry.scope, "direct-entry scope"),
+    ...(entry.schedule === undefined ? {} : { schedule: copyValidatedData<RecurringSchedule>(entry.schedule, "direct-entry schedule") }),
+    ...(entry.restrictions === undefined ? {} : { restrictions: copyValidatedRestrictions(entry.restrictions) }),
   });
 }
 

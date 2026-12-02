@@ -106,6 +106,7 @@ describe("inspectAccess", () => {
       { resource: new Date(0) },
       { resource: customArray },
       { note: "x".repeat(100_001) },
+      { ["x".repeat(100_001)]: "" },
     ];
     for (const restrictions of invalids) {
       const malformed = adapter({ async read() {
@@ -115,11 +116,30 @@ describe("inspectAccess", () => {
     }
     expect(getterCalls).toBe(0);
 
-    const maximumText = { note: "x".repeat(100_000) };
+    const maximumText = { note: "x".repeat(99_996) };
     const atLimit = await inspectAccess(adapter({ async read() {
       return { status: "ok", assignments: [], directEntries: [{ id: "d", principalId: "sara", action: "invoice:read", effect: "grant", scope: { kind: "global" }, restrictions: maximumText }], roleDefinitions: [] };
     } }), { principalId: "sara", orgId: "acme" });
     expect(atLimit.status).toBe("ok");
+
+    const restrictionResult = async (restrictions: Readonly<Record<string, unknown>>) => inspectAccess(adapter({ async read() {
+      return { status: "ok", assignments: [], directEntries: [{ id: "d", principalId: "sara", action: "invoice:read", effect: "grant", scope: { kind: "global" }, restrictions }], roleDefinitions: [] };
+    } }), { principalId: "sara", orgId: "acme" });
+    const nestedToDepth = (depth: number): Readonly<Record<string, unknown>> => {
+      let value: unknown = true;
+      for (let index = 0; index < depth; index += 1) value = { child: value };
+      return value as Readonly<Record<string, unknown>>;
+    };
+    expect((await restrictionResult(nestedToDepth(32))).status).toBe("ok");
+    await expect(restrictionResult(nestedToDepth(33))).rejects.toThrow(/contract violation/i);
+
+    const entries = (count: number, value: () => unknown) => Object.fromEntries(
+      Array.from({ length: count }, (_, index) => [`k${index}`, value()]),
+    );
+    expect((await restrictionResult(entries(10_000, () => true))).status).toBe("ok");
+    await expect(restrictionResult(entries(10_001, () => true) as Record<string, unknown>)).rejects.toThrow(/contract violation/i);
+    expect((await restrictionResult(entries(9_999, () => ({})))).status).toBe("ok");
+    await expect(restrictionResult(entries(10_000, () => ({})) as Record<string, unknown>)).rejects.toThrow(/contract violation/i);
   });
 
   it("rejects inverted validity bounds and year 0000", async () => {
@@ -211,10 +231,19 @@ describe("inspectAccess", () => {
       return { status: "ok", assignments: [], directEntries: [{ id: "d", principalId: "sara", action: "invoice:read", effect: "grant", scope: { kind: "global" }, schedule: { timezone: "UTC", dates: [{ date: "2025-02-31", times: [] }] } }], roleDefinitions: [] } as never;
     } });
     await expect(inspectAccess(invalidSchedule, { principalId: "sara", orgId: "acme" })).rejects.toThrow(/contract violation/i);
-    const invalidTimezone = adapter({ async read() {
-      return { status: "ok", assignments: [], directEntries: [{ id: "d", principalId: "sara", action: "invoice:read", effect: "grant", scope: { kind: "global" }, schedule: { timezone: "Not/AZone", weeks: [] } }], roleDefinitions: [] } as never;
+    const invalidTimezones = ["Not/AZone", "GMT0", "gmt0", "Etc/GMT", "Greenwich"];
+    for (const timezone of invalidTimezones) {
+      const invalidTimezone = adapter({ async read() {
+        return { status: "ok", assignments: [], directEntries: [{ id: "d", principalId: "sara", action: "invoice:read", effect: "grant", scope: { kind: "global" }, schedule: { timezone, weeks: [] } }], roleDefinitions: [] } as never;
+      } });
+      await expect(inspectAccess(invalidTimezone, { principalId: "sara", orgId: "acme" })).rejects.toThrow(/contract violation/i);
+    }
+
+    const customWeeks = Object.setPrototypeOf([{ day: "monday", times: [{ start: "09:00", end: "17:00" }] }], { custom: true });
+    const customArraySchedule = adapter({ async read() {
+      return { status: "ok", assignments: [], directEntries: [{ id: "d", principalId: "sara", action: "invoice:read", effect: "grant", scope: { kind: "global" }, schedule: { timezone: "UTC", weeks: customWeeks } }], roleDefinitions: [] } as never;
     } });
-    await expect(inspectAccess(invalidTimezone, { principalId: "sara", orgId: "acme" })).rejects.toThrow(/contract violation/i);
+    await expect(inspectAccess(customArraySchedule, { principalId: "sara", orgId: "acme" })).rejects.toThrow(/contract violation/i);
     const unknownAction = adapter({ async read() {
       return { status: "ok", assignments: [], directEntries: [{ id: "x", principalId: "sara", action: "invoice:archive", effect: "grant", scope: { kind: "global" } }], roleDefinitions: [] } as never;
     } });
@@ -299,6 +328,11 @@ describe("inspectAccess", () => {
       return { status: "ok", assignments: [{ id: "private-assignment", principalId: "sara", roleName: "finance", scope: { kind: "organization", id: "acme" } }], directEntries: [], roleDefinitions: definitions };
     } });
     const request = { adapter: source, targetPrincipalId: "sara", orgId: "acme" };
+    const unauthenticated = await handleInspectionRequest({ ...request, session: undefined });
+    expect(unauthenticated.status).toBe(401);
+    expect(unauthenticated.body).not.toContain("private-assignment");
+    expect(reads).toBe(0);
+
     const forbiddenSession = { principalId: "operator", permissions: [], organizationIds: ["acme"] };
     const denied = await handleInspectionRequest({ ...request, session: forbiddenSession });
     expect(denied.status).toBe(403);

@@ -7,8 +7,8 @@ interface HostSession {
 }
 
 type InspectionRequest<Action extends string> = {
-  /** Trusted session populated by the host's authentication middleware. */
-  readonly session: HostSession;
+  /** Trusted session populated by the host's authentication middleware, or absent for unauthenticated requests. */
+  readonly session: HostSession | undefined;
   readonly adapter: AccessInspectionAdapter<Action, "orgId">;
   readonly targetPrincipalId: string;
   readonly orgId: string;
@@ -16,6 +16,7 @@ type InspectionRequest<Action extends string> = {
 
 /** Example host endpoint: authorize report access before reading or serializing target records. */
 export async function handleInspectionRequest<Action extends string>(input: InspectionRequest<Action>) {
+  if (!input.session) return { status: 401 as const, body: JSON.stringify({ error: "unauthenticated" }) };
   if (!input.session.permissions.includes("access:inspect") || !input.session.organizationIds.includes(input.orgId)) {
     return { status: 403 as const, body: JSON.stringify({ error: "forbidden" }) };
   }
