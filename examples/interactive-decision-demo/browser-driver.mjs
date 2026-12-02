@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { serveGallery } from "./server.mjs";
 
 const DEFAULT_TIMEOUT_MS = 10_000;
+const BROWSER_SHUTDOWN_TIMEOUT_MS = 15_000;
 const systemTimers = {
   now: () => Date.now(),
   setTimeout: (callback, delay) => setTimeout(callback, delay),
@@ -147,30 +148,42 @@ export async function reloadDocument(client, { timeoutMs = DEFAULT_TIMEOUT_MS, p
 
 export async function closeBrowser(browser, child, server, directory, remove = removeProfile, { timeoutMs = DEFAULT_TIMEOUT_MS, timers = systemTimers } = {}) {
   const errors = [];
+  const deadline = timers.now() + timeoutMs;
+  const cleanupReserveMs = Math.max(2, Math.floor(timeoutMs / 10));
+  const remaining = () => Math.max(0, deadline - timers.now());
+  const remainingForProcess = () => Math.max(0, remaining() - cleanupReserveMs);
   const attempt = async (cleanup) => {
     try { await cleanup(); }
     catch (error) { errors.push(error); }
   };
+  const bounded = (stage, operation, budget = remaining()) => {
+    if (budget <= 0 || remaining() <= 0) {
+      return Promise.reject(new Error(`Chromium shutdown deadline expired before ${stage}`));
+    }
+    return withTimeout(operation(), Math.min(budget, remaining()), `Chromium shutdown timed out during ${stage}`, timers);
+  };
 
   if (browser) {
-    await attempt(() => browser.send("Browser.close"));
+    const closeBudget = Math.min(10_000, Math.ceil(timeoutMs * 2 / 3), remainingForProcess());
+    await attempt(() => bounded("Browser.close", () => browser.send("Browser.close", {}, { timeoutMs: closeBudget, timers }), closeBudget));
     await attempt(() => browser.close());
   }
   let processStopped = !child || child.exitCode !== null;
   if (child && !processStopped) {
-    try { processStopped = await waitFor(child.exited, timeoutMs, timers); }
+    const gracefulExitBudget = Math.ceil(remainingForProcess() / 2);
+    try { processStopped = await waitFor(child.exited, gracefulExitBudget, timers); }
     catch (error) { errors.push(error); }
     processStopped ||= child.exitCode !== null;
     if (!processStopped) {
       await attempt(() => child.kill("SIGKILL"));
-      try { processStopped = await waitFor(child.exited, timeoutMs, timers); }
+      try { processStopped = await waitFor(child.exited, remainingForProcess(), timers); }
       catch (error) { errors.push(error); }
       processStopped ||= child.exitCode !== null;
       if (!processStopped) errors.push(new Error(`Chromium did not exit after forced termination; profile retained at ${directory}`));
     }
   }
-  if (server) await attempt(() => server.stop(true));
-  if (directory && processStopped) await attempt(() => remove(directory));
+  if (server) await attempt(() => bounded("server stop", () => server.stop(true), Math.floor(remaining() / 2)));
+  if (directory && processStopped) await attempt(() => bounded("profile removal", () => remove(directory)));
 
   if (errors.length === 1) throw errors[0];
   if (errors.length > 1) throw new AggregateError(errors, "Browser cleanup failed");
@@ -187,7 +200,7 @@ export async function startBrowser({
   executable = process.env.BROWSER_EXECUTABLE ?? Bun.which("google-chrome") ?? Bun.which("chromium") ?? Bun.which("chromium-browser"),
   remove = removeProfile,
   startupTimeoutMs = DEFAULT_TIMEOUT_MS,
-  exitTimeoutMs = DEFAULT_TIMEOUT_MS,
+  exitTimeoutMs = BROWSER_SHUTDOWN_TIMEOUT_MS,
   timers = systemTimers,
 } = {}) {
   if (!executable) throw new Error("Set BROWSER_EXECUTABLE to an installed Chromium executable. See README.md.");
@@ -283,14 +296,20 @@ export async function startBrowser({
             await page.evaluate(`document.querySelector(${JSON.stringify(selector)}).dispatchEvent(new Event('change',{bubbles:true}))`);
             await page.settle();
           },
-          async settle() {
-            await page.evaluate("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))");
+          async settle({ timeoutMs = DEFAULT_TIMEOUT_MS } = {}) {
+            await page.evaluate("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))", { timeoutMs });
           },
-          async open() {
-            await client.send("Page.navigate", { url: server.url.href });
-            await page.wait("document.querySelectorAll('#cars-tbody tr[data-car-id]').length > 0 && document.querySelectorAll('#perm-summary li').length === 5");
-            await page.evaluate("document.fonts.ready.then(() => true)");
-            await page.settle();
+          async open({ timeoutMs = DEFAULT_TIMEOUT_MS } = {}) {
+            const deadline = timers.now() + timeoutMs;
+            const duringOpen = (stage, operation) => {
+              const remaining = deadline - timers.now();
+              if (remaining <= 0) throw new Error(`Browser page open timed out during ${stage}`);
+              return withTimeout(operation(remaining), remaining, `Browser page open timed out during ${stage}`, timers);
+            };
+            await duringOpen("navigation", remaining => client.send("Page.navigate", { url: server.url.href }, { timeoutMs: remaining, timers }));
+            await duringOpen("gallery readiness", remaining => page.wait("document.querySelectorAll('#cars-tbody tr[data-car-id]').length > 0 && document.querySelectorAll('#perm-summary li').length === 5", { timeoutMs: remaining }));
+            await duringOpen("font readiness", remaining => page.evaluate("document.fonts.ready.then(() => true)", { timeoutMs: remaining }));
+            await duringOpen("render settling", remaining => page.settle({ timeoutMs: remaining }));
           },
           async reload() {
             await reloadDocument(client, { timers });

@@ -7,6 +7,26 @@ let page;
 const row = '#cars-tbody tr[data-car-id="1"]';
 const text = (selector) => page.evaluate(`document.querySelector(${JSON.stringify(selector)}).textContent`);
 const principal = (id) => page.click(`[data-principal="${id}"]`);
+const errorDetails = (error, seen = new Set()) => {
+  if (!(error instanceof Error)) return String(error);
+  if (seen.has(error)) return `${error.name}: ${error.message} (circular reference)`;
+  seen.add(error);
+  const nested = error instanceof AggregateError ? [...error.errors] : error.cause ? [error.cause] : [];
+  const details = nested.map(item => errorDetails(item, seen));
+  return `${error.name}: ${error.message}${details.length ? ` [${details.join("; ")}]` : ""}`;
+};
+const lifecycleStage = async (stage, operation) => {
+  const startedAt = Date.now();
+  console.info(`[BROWSER-LIFECYCLE] start ${stage}`);
+  try {
+    const result = await operation();
+    console.info(`[BROWSER-LIFECYCLE] done ${stage} ${Date.now() - startedAt}ms`);
+    return result;
+  } catch (error) {
+    console.error(`[BROWSER-LIFECYCLE] failed ${stage} ${Date.now() - startedAt}ms: ${errorDetails(error)}`);
+    throw error;
+  }
+};
 const crop = async (name, selector) => {
   if (process.env.GALLERY_EVIDENCE_DIR) {
     if (name === "explanation") await page.resize(540);
@@ -15,13 +35,16 @@ const crop = async (name, selector) => {
   }
 };
 
-beforeAll(async () => { browser = await startBrowser(); });
-beforeEach(async () => { page = await browser.page(); await page.open(); });
+beforeAll(async () => { browser = await lifecycleStage("browser startup", () => startBrowser()); });
+beforeEach(async () => {
+  page = await lifecycleStage("page setup", () => browser.page());
+  await lifecycleStage("page open", () => page.open());
+});
 afterEach(async () => {
   try { expect(page.errors).toEqual([]); }
-  finally { await page.close(); }
+  finally { await lifecycleStage("page cleanup", () => page?.close()); }
 });
-afterAll(async () => { await browser?.close(); });
+afterAll(async () => { await lifecycleStage("browser cleanup", () => browser?.close()); });
 
 test("characterization: denied Save from a stale editor leaves car data unchanged", async () => {
   await principal("admin");
