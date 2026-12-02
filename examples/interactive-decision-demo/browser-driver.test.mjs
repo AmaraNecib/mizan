@@ -144,10 +144,9 @@ test("shutdown removes the profile when the child exits after forced termination
     exited: exit.promise,
     kill(signal) {
       calls.push(`kill:${signal}`);
-      this.exitCode = 0;
-      exit.resolve(0);
     },
   };
+  let settled = false;
   const closing = closeBrowser(
     { send: async () => ({}), close: () => calls.push("socket") },
     child,
@@ -155,9 +154,14 @@ test("shutdown removes the profile when the child exits after forced termination
     "profile",
     async path => calls.push(`remove:${path}`),
     { timeoutMs: 6, timers },
-  );
+  ).finally(() => { settled = true; });
   await flushMicrotasks();
   timers.fireNext();
+  await flushMicrotasks();
+  expect(calls).toEqual(["socket", "kill:SIGKILL"]);
+  expect(settled).toBe(false);
+  child.exitCode = 0;
+  exit.resolve(0);
   await closing;
   expect(calls).toEqual(["socket", "kill:SIGKILL", "server", "remove:profile"]);
   expect(timers.now()).toBe(3);
