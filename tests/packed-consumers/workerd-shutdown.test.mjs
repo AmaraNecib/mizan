@@ -8,8 +8,10 @@ import { PassThrough } from 'node:stream';
 import { stopWorkerd, testWorkerd } from './workerd.mjs';
 
 // Exercise the same child listeners and finally block as the packed runtime probe.
-for (const closes of [true, false]) {
-  test(`failed runtime probe ${closes ? 'captures output after exit' : 'reports both failures'}`, async t => {
+for (const scenario of ['captures output after exit', 'reports both failures', 'reports only the verification failure after error then close']) {
+  test(`failed runtime probe ${scenario}`, async t => {
+    const closes = scenario === 'captures output after exit';
+    const errorThenClose = scenario.startsWith('reports only');
     const cwd = await mkdtemp(join(tmpdir(), 'mizan-probe-'));
     t.after(() => rm(cwd, { recursive: true, force: true }));
     await mkdir(join(cwd, 'node_modules/@mizan/core/dist'), { recursive: true });
@@ -20,17 +22,28 @@ for (const closes of [true, false]) {
       const child = Object.assign(new EventEmitter(), {
         pid: 123, exitCode: closes ? 1 : null, signalCode: null,
         stdout: new PassThrough(), stderr: new PassThrough(), unref() {},
-        kill() { throw signalError; },
+        kill() {
+          // Advance the shutdown deadline only after the signal has been attempted.
+          if (!closes && !errorThenClose) setImmediate(() => t.mock.timers.tick(2000));
+          throw signalError;
+        },
       });
       if (closes) setImmediate(() => {
         child.emit('exit', 1);
         setImmediate(() => { child.stderr.write('last diagnostic'); child.emit('close', 1); });
       });
-      else queueMicrotask(() => child.emit('error', new Error('probe failed')));
+      else queueMicrotask(() => {
+        child.emit('error', new Error('probe failed'));
+        if (errorThenClose) setImmediate(() => child.emit('close', 1));
+      });
       return child;
     };
-    await assert.rejects(testWorkerd({ cwd, mode: 'core', executable: process.execPath, spawnChild, shutdownWaitMs: closes ? 2000 : 20 }), error => {
-      if (closes) assert.match(error.message, /did not become ready/);
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    await assert.rejects(testWorkerd({ cwd, mode: 'core', executable: process.execPath, spawnChild }), error => {
+      if (errorThenClose) {
+        assert.equal(error.code, 'ERR_ASSERTION');
+        assert.match(error.message, /workerd did not become ready: Error: probe failed/);
+      } else if (closes) assert.match(error.message, /did not become ready/);
       else {
         assert(error instanceof AggregateError);
         assert.equal(error.errors.length, 2);
@@ -48,20 +61,26 @@ for (const closes of [true, false]) {
 test('a failed signal racing with close is not proof the child is still running', async () => {
   let attempts = 0;
   const child = { pid: 1, exitCode: null, signalCode: null, kill() { attempts++; throw Error('already gone'); } };
-  await stopWorkerd(child, Promise.resolve(), 10);
+  await stopWorkerd(child, Promise.resolve());
   assert.equal(attempts, 1);
 });
 
 for (const onSignal of ['SIGTERM', 'SIGKILL', null]) {
-  test(`bounded shutdown: exit on ${onSignal ?? 'neither signal'}`, { timeout: 1500 }, async () => {
+  test(`bounded shutdown: exit on ${onSignal ?? 'neither signal'}`, { timeout: 1500 }, async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
     let finish;
     const closed = new Promise(resolve => { finish = resolve; });
     const calls = [];
     const child = { pid: 1, exitCode: null, signalCode: null,
-      kill(signal) { calls.push(signal); if (signal === onSignal) finish(); return true; },
+      kill(signal) {
+        calls.push(signal);
+        if (signal === onSignal) finish();
+        else queueMicrotask(() => t.mock.timers.tick(2000));
+        return true;
+      },
       stdout: { destroy() { calls.push('stdout'); } }, stderr: { destroy() { calls.push('stderr'); } },
       unref() { calls.push('unref'); } };
-    const shutdown = stopWorkerd(child, closed, 10);
+    const shutdown = stopWorkerd(child, closed);
     if (!onSignal) await assert.rejects(shutdown, /did not close/);
     else await shutdown;
     assert.deepEqual(calls, onSignal === 'SIGTERM' ? ['SIGTERM'] : onSignal === 'SIGKILL' ? ['SIGTERM','SIGKILL'] : ['SIGTERM','SIGKILL','stdout','stderr','unref']);
