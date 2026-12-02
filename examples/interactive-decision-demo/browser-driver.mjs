@@ -149,7 +149,7 @@ export async function reloadDocument(client, { timeoutMs = DEFAULT_TIMEOUT_MS, p
 export async function closeBrowser(browser, child, server, directory, remove = removeProfile, { timeoutMs = DEFAULT_TIMEOUT_MS, timers = systemTimers } = {}) {
   const errors = [];
   const deadline = timers.now() + timeoutMs;
-  const cleanupReserveMs = Math.max(1, Math.floor(timeoutMs / 10));
+  const cleanupReserveMs = Math.max(2, Math.floor(timeoutMs / 10));
   const remaining = () => Math.max(0, deadline - timers.now());
   const remainingForProcess = () => Math.max(0, remaining() - cleanupReserveMs);
   const attempt = async (cleanup) => {
@@ -182,7 +182,7 @@ export async function closeBrowser(browser, child, server, directory, remove = r
       if (!processStopped) errors.push(new Error(`Chromium did not exit after forced termination; profile retained at ${directory}`));
     }
   }
-  if (server) await attempt(() => bounded("server stop", () => server.stop(true)));
+  if (server) await attempt(() => bounded("server stop", () => server.stop(true), Math.floor(remaining() / 2)));
   if (directory && processStopped) await attempt(() => bounded("profile removal", () => remove(directory)));
 
   if (errors.length === 1) throw errors[0];

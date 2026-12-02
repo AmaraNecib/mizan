@@ -164,7 +164,7 @@ test("shutdown removes the profile when the child exits after forced termination
   exit.resolve(0);
   await closing;
   expect(calls).toEqual(["socket", "kill:SIGKILL", "server", "remove:profile"]);
-  expect(timers.now()).toBe(3);
+  expect(timers.now()).toBe(2);
 });
 
 test("shutdown shares one deadline across Browser.close and child termination", async () => {
@@ -188,6 +188,25 @@ test("shutdown shares one deadline across Browser.close and child termination", 
   expect(error.errors.some(item => item.message === "Chromium shutdown timed out during Browser.close")).toBe(true);
   expect(timers.now()).toBeLessThanOrEqual(6);
   expect(calls).toEqual(["socket", "kill", "server"]);
+});
+
+test("stalled server stop leaves the profile removal budget available", async () => {
+  const timers = manualTimers();
+  const calls = [];
+  const cleanup = closeBrowser(
+    null,
+    { exitCode: 0 },
+    { stop: () => new Promise(() => {}) },
+    "profile",
+    async path => calls.push(`remove:${path}`),
+    { timeoutMs: 10, timers },
+  );
+  await flushMicrotasks();
+  timers.fireNext();
+  const error = await cleanup.catch(failure => failure);
+  expect(error.message).toBe("Chromium shutdown timed out during server stop");
+  expect(calls).toEqual(["remove:profile"]);
+  expect(timers.now()).toBe(5);
 });
 
 test("shutdown does not start asynchronous cleanup after its deadline", async () => {
