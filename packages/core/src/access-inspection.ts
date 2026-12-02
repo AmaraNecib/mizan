@@ -120,6 +120,29 @@ interface CopyBudget {
   readonly maxDepth: number;
 }
 
+interface CopyPolicy {
+  readonly optionalFields?: readonly string[];
+  readonly properties?: Readonly<Record<string, CopyPolicy>>;
+  readonly arrayItem?: CopyPolicy;
+}
+
+const INSPECTION_ACTION_COPY_POLICY: CopyPolicy = {
+  optionalFields: ["scope", "startsAt", "expiresAt", "schedule", "restrictions"],
+};
+const INSPECTION_DEFINITIONS_COPY_POLICY: CopyPolicy = {
+  arrayItem: { properties: { actions: { arrayItem: INSPECTION_ACTION_COPY_POLICY } } },
+};
+const CODE_ROLE_AUTHORITY_COPY_POLICY: CopyPolicy = {
+  properties: { definitions: INSPECTION_DEFINITIONS_COPY_POLICY },
+};
+const ACCESS_INSPECTION_RESULT_COPY_POLICY: CopyPolicy = {
+  properties: {
+    assignments: { arrayItem: { optionalFields: ["startsAt", "expiresAt", "schedule", "restrictions"] } },
+    directEntries: { arrayItem: { optionalFields: ["startsAt", "expiresAt", "schedule", "restrictions"] } },
+    roleDefinitions: INSPECTION_DEFINITIONS_COPY_POLICY,
+  },
+};
+
 function createCopyBudget(limits = { nodes: 10_000, entries: 10_000, text: 100_000, arrayLength: 10_000, depth: 32 }): CopyBudget {
   return { nodes: 0, entries: 0, text: 0, maxNodes: limits.nodes, maxEntries: limits.entries, maxText: limits.text, maxArrayLength: limits.arrayLength, maxDepth: limits.depth };
 }
@@ -230,7 +253,7 @@ function validBounds(record: Record<string, unknown>): boolean {
     timestampValue(record.startsAt as string) <= timestampValue(record.expiresAt as string);
 }
 
-function copySafeData(value: unknown, depth = 0, budget = createCopyBudget(), ancestors = new Set<object>()): unknown {
+function copySafeData(value: unknown, depth = 0, budget = createCopyBudget(), ancestors = new Set<object>(), policy?: CopyPolicy): unknown {
   if (depth > budget.maxDepth) return undefined;
   if (typeof value === "string") {
     budget.text += value.length;
@@ -252,7 +275,7 @@ function copySafeData(value: unknown, depth = 0, budget = createCopyBudget(), an
       for (let index = 0; index < length; index += 1) {
         const descriptor = Object.getOwnPropertyDescriptor(value, String(index));
         if (!descriptor || !("value" in descriptor) || !descriptor.enumerable || descriptor.value === undefined) return undefined;
-        const item = copySafeData(descriptor.value, depth + 1, budget, ancestors);
+        const item = copySafeData(descriptor.value, depth + 1, budget, ancestors, policy?.arrayItem);
         if (item === undefined) return undefined;
         copy.push(item);
       }
@@ -270,7 +293,8 @@ function copySafeData(value: unknown, depth = 0, budget = createCopyBudget(), an
       if (budget.text > budget.maxText) return undefined;
       const descriptor = Object.getOwnPropertyDescriptor(value, key);
       if (!descriptor || !("value" in descriptor) || !descriptor.enumerable) return undefined;
-      const item = copySafeData(descriptor.value, depth + 1, budget, ancestors);
+      if (descriptor.value === undefined && policy?.optionalFields?.includes(key)) continue;
+      const item = copySafeData(descriptor.value, depth + 1, budget, ancestors, policy?.properties?.[key]);
       if (item === undefined) return undefined;
       copy[key] = item;
     }
@@ -288,34 +312,10 @@ function copiedRestrictions(value: unknown, budget = createCopyBudget()): Readon
   return copy !== null && typeof copy === "object" && !Array.isArray(copy) ? copy as Readonly<Record<string, unknown>> : undefined;
 }
 
-function copyInspectionData<Value>(value: unknown, budget: CopyBudget, label: string): Value {
-  const copy = copySafeData(value, 0, budget);
+function copyInspectionData<Value>(value: unknown, budget: CopyBudget, label: string, policy?: CopyPolicy): Value {
+  const copy = copySafeData(value, 0, budget, new Set<object>(), policy);
   if (copy === undefined) contractFault(`${label} exceeds inspection limits or contains unsupported data`);
   return copy as Value;
-}
-
-function omitUndefinedOptionalFields(value: unknown, allowed: readonly string[], optional: readonly string[]): unknown {
-  const record = dataRecord(value, allowed);
-  if (!record) return value;
-  for (const key of optional) {
-    if (Object.hasOwn(record, key) && record[key] === undefined) delete record[key];
-  }
-  return record;
-}
-
-function normalizeRows(value: unknown, allowed: readonly string[], optional: readonly string[]): unknown {
-  const rows = dataArray(value);
-  return rows === undefined ? value : rows.map((row) => omitUndefinedOptionalFields(row, allowed, optional));
-}
-
-function normalizeDefinitions(value: unknown): unknown {
-  const definitions = dataArray(value);
-  if (definitions === undefined) return value;
-  return definitions.map((definition) => {
-    const role = dataRecord(definition, ["name", "actions"]);
-    if (!role) return definition;
-    return { ...role, actions: normalizeRows(role.actions, ["action", "scope", "startsAt", "expiresAt", "schedule", "restrictions"], ["scope", "startsAt", "expiresAt", "schedule", "restrictions"]) };
-  });
 }
 
 function validateActionFields<Action extends string>(value: unknown): value is InspectionAction<Action> {
@@ -406,10 +406,8 @@ export async function inspectAccess<Action extends string, OrganizationField ext
     (roleAuthorityInput.kind === "stored" && Object.hasOwn(roleAuthorityInput, "definitions"))) {
     contractFault("adapter role authority or action catalog is invalid");
   }
-  const roleAuthorityInputSnapshot = roleAuthorityInput.kind === "code"
-    ? { ...roleAuthorityInput, definitions: normalizeDefinitions(roleAuthorityInput.definitions) }
-    : roleAuthorityInput;
-  const roleAuthoritySnapshot = copyInspectionData<Record<string, unknown>>(roleAuthorityInputSnapshot, inspectionBudget, "role authority");
+  const roleAuthorityPolicy = roleAuthorityInput.kind === "code" ? CODE_ROLE_AUTHORITY_COPY_POLICY : undefined;
+  const roleAuthoritySnapshot = copyInspectionData<Record<string, unknown>>(roleAuthorityInput, inspectionBudget, "role authority", roleAuthorityPolicy);
   const roleAuthority = dataRecord(roleAuthoritySnapshot, ["kind", "definitions"]);
   const actionCatalogSnapshot = copyInspectionData<unknown[]>(adapter.actionCatalog, inspectionBudget, "action catalog");
   const actionCatalog = dataArray(actionCatalogSnapshot);
@@ -434,10 +432,10 @@ export async function inspectAccess<Action extends string, OrganizationField ext
   }
 
   const readPayload = copyInspectionData<Record<string, unknown>>({
-    assignments: normalizeRows(read.assignments, ["id", "principalId", "roleName", "scope", "startsAt", "expiresAt", "schedule", "restrictions"], ["startsAt", "expiresAt", "schedule", "restrictions"]),
-    directEntries: normalizeRows(read.directEntries, ["id", "principalId", "action", "effect", "scope", "startsAt", "expiresAt", "schedule", "restrictions"], ["startsAt", "expiresAt", "schedule", "restrictions"]),
-    ...(roleAuthority.kind === "stored" ? { roleDefinitions: normalizeDefinitions(read.roleDefinitions) } : {}),
-  }, inspectionBudget, "adapter result");
+    assignments: read.assignments,
+    directEntries: read.directEntries,
+    ...(roleAuthority.kind === "stored" ? { roleDefinitions: read.roleDefinitions } : {}),
+  }, inspectionBudget, "adapter result", ACCESS_INSPECTION_RESULT_COPY_POLICY);
   const assignmentRows = dataArray(readPayload.assignments);
   const directEntries = dataArray(readPayload.directEntries);
   if (!assignmentRows || !assignmentRows.every(validateAssignment) || !directEntries || !directEntries.every(validateEntry<Action>)) {
