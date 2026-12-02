@@ -95,6 +95,11 @@ describe("inspectAccess", () => {
       return { status: "ok", assignments: [{ id: "a", principalId: "sara", roleName: "finance", scope: { kind: "organization", id: "acme" } }], directEntries: [], roleDefinitions: [] };
     } });
     await expect(inspectAccess(stored, { principalId: "sara", orgId: "acme" })).rejects.toThrow(/missing role definition/i);
+
+    const missingOutOfScopeRole = adapter({ async read() {
+      return { status: "ok", assignments: [{ id: "a-outside", principalId: "sara", roleName: "missing", scope: { kind: "organization", id: "beta" } }], directEntries: [], roleDefinitions: [] };
+    } });
+    await expect(inspectAccess(missingOutOfScopeRole, { principalId: "sara", orgId: "acme" })).rejects.toThrow(/missing role definition/i);
   });
 
   it("copies nested restrictions as frozen safe data and rejects invalid shapes without getters", async () => {

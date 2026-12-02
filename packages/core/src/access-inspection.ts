@@ -440,9 +440,9 @@ export async function inspectAccess<Action extends string, OrganizationField ext
     if (assignment.principalId !== query.principalId) contractFault("adapter returned an assignment for another principal");
     if (seenAssignmentIds.has(assignment.id)) contractFault(`duplicate assignment identity ${assignment.id}`);
     seenAssignmentIds.add(assignment.id);
-    if (!applicable(assignment.scope, organizationId)) continue;
     const role = definitionByName.get(assignment.roleName);
     if (!role) contractFault(`missing role definition for ${assignment.roleName}`);
+    if (!applicable(assignment.scope, organizationId)) continue;
     const actions = role.applicableActions;
     accountReportArrayItem(inspectionBudget, "role assignments");
     assignments.push(copyInspectionAssignment(assignment, actions, inspectionBudget));
