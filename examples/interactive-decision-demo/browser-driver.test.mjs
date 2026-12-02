@@ -135,6 +135,34 @@ test("close force-kills a stuck child and retains its live profile", async () =>
   expect(settled).toBe(true);
 });
 
+test("shutdown removes the profile when the child exits after forced termination", async () => {
+  const timers = manualTimers();
+  const exit = deferred();
+  const calls = [];
+  const child = {
+    exitCode: null,
+    exited: exit.promise,
+    kill(signal) {
+      calls.push(`kill:${signal}`);
+      this.exitCode = 0;
+      exit.resolve(0);
+    },
+  };
+  const closing = closeBrowser(
+    { send: async () => ({}), close: () => calls.push("socket") },
+    child,
+    { stop: () => calls.push("server") },
+    "profile",
+    async path => calls.push(`remove:${path}`),
+    { timeoutMs: 6, timers },
+  );
+  await flushMicrotasks();
+  timers.fireNext();
+  await closing;
+  expect(calls).toEqual(["socket", "kill:SIGKILL", "server", "remove:profile"]);
+  expect(timers.now()).toBe(3);
+});
+
 test("shutdown shares one deadline across Browser.close and child termination", async () => {
   const timers = manualTimers();
   const calls = [];
@@ -392,6 +420,7 @@ test("page open shares one deadline and names the stalled lifecycle stage", asyn
   await flushMicrotasks();
   expect(timers.now()).toBe(3);
   timers.fireNext();
+  expect(timers.now()).toBe(5);
   await expect(opening).rejects.toThrow("Browser page open timed out during font readiness");
   await page.close();
   await driver.close();
