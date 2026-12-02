@@ -1,7 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import { evaluate } from "../src/direct-evaluation.js";
 import { inspectAccess, type AccessInspectionAdapter } from "../src/access-inspection.js";
-import { inspectAsHostAdmin } from "./fixtures/access-inspection-host.js";
+import { handleInspectionRequest } from "./fixtures/access-inspection-host.js";
 
 const definitions = [{ name: "finance", actions: [
   { action: "invoice:approve", scope: { kind: "organization" as const, id: "acme" }, startsAt: "2025-01-01T00:00:00.000Z", expiresAt: "2026-01-01T00:00:00.000Z", restrictions: { resource: "invoice" } },
@@ -97,12 +97,15 @@ describe("inspectAccess", () => {
     let getterCalls = 0;
     const restrictionsWithGetter = { resource: {} };
     Object.defineProperty(restrictionsWithGetter.resource, "secret", { enumerable: true, get() { getterCalls += 1; return true; } });
+    const customArray = Object.setPrototypeOf(["invoice"], { custom: true });
     const invalids = [
       Object.assign(Object.create({ inherited: true }), { resource: "invoice" }),
       { [Symbol("private")]: true },
       restrictionsWithGetter,
       (() => { const cyclic: Record<string, unknown> = {}; cyclic.self = cyclic; return cyclic; })(),
       { resource: new Date(0) },
+      { resource: customArray },
+      { note: "x".repeat(100_001) },
     ];
     for (const restrictions of invalids) {
       const malformed = adapter({ async read() {
@@ -111,6 +114,12 @@ describe("inspectAccess", () => {
       await expect(inspectAccess(malformed, { principalId: "sara", orgId: "acme" })).rejects.toThrow(/contract violation/i);
     }
     expect(getterCalls).toBe(0);
+
+    const maximumText = { note: "x".repeat(100_000) };
+    const atLimit = await inspectAccess(adapter({ async read() {
+      return { status: "ok", assignments: [], directEntries: [{ id: "d", principalId: "sara", action: "invoice:read", effect: "grant", scope: { kind: "global" }, restrictions: maximumText }], roleDefinitions: [] };
+    } }), { principalId: "sara", orgId: "acme" });
+    expect(atLimit.status).toBe("ok");
   });
 
   it("rejects inverted validity bounds and year 0000", async () => {
@@ -124,6 +133,11 @@ describe("inspectAccess", () => {
       const malformed = adapter({ async read() { return { status: "ok", ...data } as never; } });
       await expect(inspectAccess(malformed, { principalId: "sara", orgId: "acme" })).rejects.toThrow(/contract violation/i);
     }
+
+    const equalInstant = adapter({ async read() {
+      return { status: "ok", assignments: [{ id: "a", principalId: "sara", roleName: "finance", scope: { kind: "global" }, startsAt: "2025-01-01T00:00:00", expiresAt: "2025-01-01T00:00:00Z" }], directEntries: [], roleDefinitions: definitions };
+    } });
+    expect((await inspectAccess(equalInstant, { principalId: "sara", orgId: "acme" })).status).toBe("ok");
   });
 
   it("rejects direct-entry identity fields on role actions", async () => {
@@ -284,13 +298,22 @@ describe("inspectAccess", () => {
       reads += 1;
       return { status: "ok", assignments: [{ id: "private-assignment", principalId: "sara", roleName: "finance", scope: { kind: "organization", id: "acme" } }], directEntries: [], roleDefinitions: definitions };
     } });
-    const denied = await inspectAsHostAdmin({ mayInspect: false, adapter: source, principalId: "sara", orgId: "acme" });
-    expect(denied).toEqual({ status: 403 });
-    expect(JSON.stringify(denied)).not.toContain("private-assignment");
+    const request = { adapter: source, targetPrincipalId: "sara", orgId: "acme" };
+    const forbiddenSession = { principalId: "operator", permissions: [], organizationIds: ["acme"] };
+    const denied = await handleInspectionRequest({ ...request, session: forbiddenSession });
+    expect(denied.status).toBe(403);
+    expect(denied.body).toBe(JSON.stringify({ error: "forbidden" }));
+    expect(denied.body).not.toContain("private-assignment");
     expect(reads).toBe(0);
-    const allowed = await inspectAsHostAdmin({ mayInspect: true, adapter: source, principalId: "sara", orgId: "acme" });
+
+    const wrongOrganization = await handleInspectionRequest({ ...request, session: { principalId: "operator", permissions: ["access:inspect"], organizationIds: ["beta"] } });
+    expect(wrongOrganization.status).toBe(403);
+    expect(wrongOrganization.body).not.toContain("private-assignment");
+    expect(reads).toBe(0);
+
+    const allowed = await handleInspectionRequest({ ...request, session: { principalId: "operator", permissions: ["access:inspect"], organizationIds: ["acme"] } });
     expect(allowed.status).toBe(200);
-    expect(allowed).toHaveProperty("body.report.roleAssignments.0.id", "private-assignment");
+    expect(JSON.parse(allowed.body)).toHaveProperty("report.roleAssignments.0.id", "private-assignment");
     expect(reads).toBe(1);
   });
 });

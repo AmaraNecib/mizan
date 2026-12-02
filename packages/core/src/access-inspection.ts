@@ -69,7 +69,8 @@ export interface AccessInspectionAdapter<Action extends string, OrganizationFiel
    * Return `unavailable` for expected store/read failures. Unexpected exceptions
    * (including adapter implementation bugs) reject and propagate to the caller.
    * Restriction values in successful rows must be finite JSON-like data; accessors,
-   * symbols, custom prototypes, cycles and oversized trees are contract faults.
+   * symbols, custom prototypes, cycles and values exceeding the depth, entry or text
+   * budget are contract faults.
    */
   read(query: { readonly principalId: string } & Record<OrganizationField, string>): Promise<AccessInspectionReadResult<Action>>;
 }
@@ -196,13 +197,22 @@ function validSchedule(value: unknown): value is RecurringSchedule {
   return validWeeks && validDates && (weeks !== undefined || dates !== undefined);
 }
 
-function validBounds(record: Record<string, unknown>): boolean {
-  return record.startsAt === undefined || record.expiresAt === undefined ||
-    Date.parse(record.startsAt as string) <= Date.parse(record.expiresAt as string);
+function timestampValue(value: string): number {
+  const normalized = value.includes("T") && !/(?:Z|[+-]\d{2}:\d{2})$/u.test(value) ? `${value}Z` : value;
+  return Date.parse(normalized);
 }
 
-function copySafeData(value: unknown, depth = 0, budget = { nodes: 0, entries: 0 }, ancestors = new Set<object>()): unknown {
-  if (value === null || typeof value === "string" || typeof value === "boolean") return value;
+function validBounds(record: Record<string, unknown>): boolean {
+  return record.startsAt === undefined || record.expiresAt === undefined ||
+    timestampValue(record.startsAt as string) <= timestampValue(record.expiresAt as string);
+}
+
+function copySafeData(value: unknown, depth = 0, budget = { nodes: 0, entries: 0, text: 0 }, ancestors = new Set<object>()): unknown {
+  if (typeof value === "string") {
+    budget.text += value.length;
+    return budget.text <= 100_000 ? value : undefined;
+  }
+  if (value === null || typeof value === "boolean") return value;
   if (typeof value === "number") return Number.isFinite(value) ? value : undefined;
   if (typeof value !== "object" || depth > 32 || ++budget.nodes > 10_000 || ancestors.has(value)) return undefined;
   ancestors.add(value);
