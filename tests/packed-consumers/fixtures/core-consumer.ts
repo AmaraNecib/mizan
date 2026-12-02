@@ -50,6 +50,7 @@ export async function run(): Promise<void> {
     // @ts-expect-error report is available only after narrowing status to ok
     void inspection.report;
   }
+  assert(inspection.status === "ok", "code-owned inspection returns a report");
   if (inspection.status === "ok") {
     const action: "records:read" | "records:manage" | undefined = inspection.report.roleAssignments[0]?.actions[0]?.action;
     assert(action === "records:read", "packed inspection retains the typed code-defined action");

@@ -294,6 +294,30 @@ function copyInspectionData<Value>(value: unknown, budget: CopyBudget, label: st
   return copy as Value;
 }
 
+function omitUndefinedOptionalFields(value: unknown, allowed: readonly string[], optional: readonly string[]): unknown {
+  const record = dataRecord(value, allowed);
+  if (!record) return value;
+  for (const key of optional) {
+    if (Object.hasOwn(record, key) && record[key] === undefined) delete record[key];
+  }
+  return record;
+}
+
+function normalizeRows(value: unknown, allowed: readonly string[], optional: readonly string[]): unknown {
+  const rows = dataArray(value);
+  return rows === undefined ? value : rows.map((row) => omitUndefinedOptionalFields(row, allowed, optional));
+}
+
+function normalizeDefinitions(value: unknown): unknown {
+  const definitions = dataArray(value);
+  if (definitions === undefined) return value;
+  return definitions.map((definition) => {
+    const role = dataRecord(definition, ["name", "actions"]);
+    if (!role) return definition;
+    return { ...role, actions: normalizeRows(role.actions, ["action", "scope", "startsAt", "expiresAt", "schedule", "restrictions"], ["scope", "startsAt", "expiresAt", "schedule", "restrictions"]) };
+  });
+}
+
 function validateActionFields<Action extends string>(value: unknown): value is InspectionAction<Action> {
   const action = dataRecord(value, ["id", "principalId", "action", "effect", "scope", "startsAt", "expiresAt", "schedule", "restrictions"]);
   return action !== undefined && typeof action.action === "string" && action.action.length > 0 &&
@@ -382,7 +406,10 @@ export async function inspectAccess<Action extends string, OrganizationField ext
     (roleAuthorityInput.kind === "stored" && Object.hasOwn(roleAuthorityInput, "definitions"))) {
     contractFault("adapter role authority or action catalog is invalid");
   }
-  const roleAuthoritySnapshot = copyInspectionData<Record<string, unknown>>(roleAuthorityInput, inspectionBudget, "role authority");
+  const roleAuthorityInputSnapshot = roleAuthorityInput.kind === "code"
+    ? { ...roleAuthorityInput, definitions: normalizeDefinitions(roleAuthorityInput.definitions) }
+    : roleAuthorityInput;
+  const roleAuthoritySnapshot = copyInspectionData<Record<string, unknown>>(roleAuthorityInputSnapshot, inspectionBudget, "role authority");
   const roleAuthority = dataRecord(roleAuthoritySnapshot, ["kind", "definitions"]);
   const actionCatalogSnapshot = copyInspectionData<unknown[]>(adapter.actionCatalog, inspectionBudget, "action catalog");
   const actionCatalog = dataArray(actionCatalogSnapshot);
@@ -391,7 +418,12 @@ export async function inspectAccess<Action extends string, OrganizationField ext
     contractFault("adapter role authority or action catalog is invalid");
   }
 
-  const result: unknown = await adapter.read(query);
+  const principalId = query.principalId;
+  const organizationField = adapter.organizationField;
+  const organizationId = query[organizationField];
+  const readAdapter = adapter.read;
+  const readQuery = Object.freeze({ principalId, [organizationField]: organizationId }) as { readonly principalId: string } & Record<OrganizationField, string>;
+  const result: unknown = await readAdapter.call(adapter, readQuery);
   const read = dataRecord(result, ["status", "assignments", "directEntries", "roleDefinitions"]);
   if (!read || (read.status !== "ok" && read.status !== "unsupported" && read.status !== "unavailable")) {
     contractFault("adapter returned an invalid result status or data properties");
@@ -402,9 +434,9 @@ export async function inspectAccess<Action extends string, OrganizationField ext
   }
 
   const readPayload = copyInspectionData<Record<string, unknown>>({
-    assignments: read.assignments,
-    directEntries: read.directEntries,
-    ...(roleAuthority.kind === "stored" ? { roleDefinitions: read.roleDefinitions } : {}),
+    assignments: normalizeRows(read.assignments, ["id", "principalId", "roleName", "scope", "startsAt", "expiresAt", "schedule", "restrictions"], ["startsAt", "expiresAt", "schedule", "restrictions"]),
+    directEntries: normalizeRows(read.directEntries, ["id", "principalId", "action", "effect", "scope", "startsAt", "expiresAt", "schedule", "restrictions"], ["startsAt", "expiresAt", "schedule", "restrictions"]),
+    ...(roleAuthority.kind === "stored" ? { roleDefinitions: normalizeDefinitions(read.roleDefinitions) } : {}),
   }, inspectionBudget, "adapter result");
   const assignmentRows = dataArray(readPayload.assignments);
   const directEntries = dataArray(readPayload.directEntries);
@@ -417,7 +449,6 @@ export async function inspectAccess<Action extends string, OrganizationField ext
     contractFault("the configured role-definition authority did not return valid definitions");
   }
   const actions = new Set<string>(actionCatalog);
-  const organizationId = query[adapter.organizationField];
   const definitionByName = new Map<string, {
     readonly definition: InspectionRoleDefinition<Action>;
     readonly applicableActions: readonly InspectionAction<Action>[];
@@ -437,7 +468,7 @@ export async function inspectAccess<Action extends string, OrganizationField ext
   const assignments: InspectionRoleAssignmentReport<Action>[] = [];
   const seenAssignmentIds = new Set<string>();
   for (const assignment of assignmentRows) {
-    if (assignment.principalId !== query.principalId) contractFault("adapter returned an assignment for another principal");
+    if (assignment.principalId !== principalId) contractFault("adapter returned an assignment for another principal");
     if (seenAssignmentIds.has(assignment.id)) contractFault(`duplicate assignment identity ${assignment.id}`);
     seenAssignmentIds.add(assignment.id);
     const role = definitionByName.get(assignment.roleName);
@@ -452,7 +483,7 @@ export async function inspectAccess<Action extends string, OrganizationField ext
   const directDenies: InspectionDirectEntry<Action>[] = [];
   const seenEntryIds = new Set<string>();
   for (const entry of directEntries) {
-    if (entry.principalId !== query.principalId) contractFault("adapter returned a direct entry for another principal");
+    if (entry.principalId !== principalId) contractFault("adapter returned a direct entry for another principal");
     if (seenEntryIds.has(entry.id)) contractFault(`duplicate direct-entry identity ${entry.id}`);
     if (!actions.has(entry.action)) contractFault(`unknown direct action ${entry.action}`);
     seenEntryIds.add(entry.id);

@@ -50,6 +50,55 @@ describe("inspectAccess", () => {
     expect(report.report.directAllows).not.toContainEqual(expect.objectContaining({ id: "d2" }));
   });
 
+  it("treats undefined declared optional fields as absent without weakening nested validation", async () => {
+    const result = await inspectAccess(adapter({ async read() {
+      return {
+        status: "ok",
+        assignments: [{ id: "a", principalId: "sara", roleName: "finance", scope: { kind: "organization", id: "acme" }, expiresAt: undefined }],
+        directEntries: [{ id: "d", principalId: "sara", action: "invoice:read", effect: "grant", scope: { kind: "global" }, restrictions: undefined }],
+        roleDefinitions: [{ name: "finance", actions: [{ action: "invoice:approve", scope: undefined, startsAt: undefined, restrictions: undefined }] }],
+      } as never;
+    } }), { principalId: "sara", orgId: "acme" });
+    expect(result.status).toBe("ok");
+    if (result.status !== "ok") throw new Error("expected complete report");
+    expect(result.report.roleAssignments[0]).not.toHaveProperty("expiresAt");
+    expect(result.report.roleAssignments[0]?.actions[0]).not.toHaveProperty("startsAt");
+    expect(result.report.directAllows[0]).not.toHaveProperty("restrictions");
+
+    const invalidRestriction = adapter({ async read() {
+      return { status: "ok", assignments: [], directEntries: [{
+        id: "d", principalId: "sara", action: "invoice:read", effect: "grant", scope: { kind: "global" }, restrictions: { note: undefined },
+      }], roleDefinitions: [] } as never;
+    } });
+    await expect(inspectAccess(invalidRestriction, { principalId: "sara", orgId: "acme" })).rejects.toThrow(/contract violation/i);
+  });
+
+  it("keeps validated request identity fixed while adapter reads are pending", async () => {
+    let finishRead!: (value: unknown) => void;
+    let receivedQuery: { principalId: string; orgId: string } | undefined;
+    const pendingRead = new Promise<unknown>((resolve) => { finishRead = resolve; });
+    const source = adapter({ async read(query) {
+      receivedQuery = query;
+      return await pendingRead as never;
+    } });
+    const request = { principalId: "sara", orgId: "acme" };
+    const pendingInspection = inspectAccess(source, request);
+    expect(receivedQuery).toEqual({ principalId: "sara", orgId: "acme" });
+    expect(receivedQuery).not.toBe(request);
+    expect(Object.isFrozen(receivedQuery)).toBe(true);
+    request.principalId = "other";
+    request.orgId = "beta";
+    expect(receivedQuery).toEqual({ principalId: "sara", orgId: "acme" });
+    finishRead({
+      status: "ok",
+      assignments: [{ id: "a-acme", principalId: "sara", roleName: "finance", scope: { kind: "organization", id: "acme" } }],
+      directEntries: [],
+      roleDefinitions: definitions,
+    });
+    const result = await pendingInspection;
+    expect(result).toMatchObject({ status: "ok", report: { roleAssignments: [{ id: "a-acme" }] } });
+  });
+
   it("keeps global role actions visible for every requested organization", async () => {
     const inspectFor = (orgId: string) => inspectAccess(adapter({ async read() {
       return { status: "ok", assignments: [{ id: "a", principalId: "sara", roleName: "finance", scope: { kind: "global" } }], directEntries: [], roleDefinitions: [{
