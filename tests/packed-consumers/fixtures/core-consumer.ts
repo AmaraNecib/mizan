@@ -175,6 +175,7 @@ export async function run(): Promise<void> {
   }
   const transitions: readonly [string, AssignmentStatus, ScheduleWindow][] = [
     ["2026-01-07T12:00:00Z", "future", "closed"],
+    ["2026-01-08T00:00:00Z", "outside-schedule", "closed"],
     ["2026-01-09T12:00:00Z", "outside-schedule", "closed"],
     ["2026-01-12T10:00:00Z", "active", "open"],
     ["2026-01-19T09:00:00Z", "expired", "open"],

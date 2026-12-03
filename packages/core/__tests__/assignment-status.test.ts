@@ -68,6 +68,7 @@ describe("inspectAccess assignment statuses", () => {
   it("reports approved primary status and independent schedule window with original records", async () => {
     for (const [instant, assignmentStatus, scheduleWindow] of [
       [Date.parse("2026-01-07T12:00:00Z"), "future", "closed"],
+      [Date.parse("2026-01-08T00:00:00Z"), "outside-schedule", "closed"],
       [Date.parse("2026-01-09T12:00:00Z"), "outside-schedule", "closed"],
       [Date.parse("2026-01-12T10:00:00Z"), "active", "open"],
       [Date.parse("2026-01-19T09:00:00Z"), "expired", "open"],
