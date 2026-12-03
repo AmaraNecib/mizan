@@ -6,6 +6,12 @@ Mizan is an open-source, runtime-neutral TypeScript authorization decision layer
 
 This repository is the Mizan monorepo and the OpenAI Build Week project submission.
 
+## API stability during development
+
+Mizan's public API is still in development. Types, adapter contracts, and function signatures may change without a deprecation period. When a clearer or safer API replaces an earlier design, we update the examples and callers in this repository rather than maintaining both forms. If you integrate Mizan now, pin the revision you use and check the current examples before upgrading.
+
+This policy governs in-development revisions. It does not itself authorize breaking published releases or change runtime support, package release decisions, or the specific legacy-retirement prerequisites in [consumer compatibility](docs/consumer-compatibility.md).
+
 ## The problem
 
 Authorization logic is repeatedly rebuilt inside application projects:
@@ -333,7 +339,7 @@ than asking one model to generate an entire system without checkpoints.
 The next steps are driven by real applications rather than by trying to solve
 every authorization problem at once:
 
-- keep the v0.1 core stable while improving adapter ergonomics and examples;
+- preserve correct authorization behavior while improving adapter ergonomics and examples;
 - add useful, tested integrations for common database and framework setups;
 - support composed sources for database facts, cache lookups, and revocation
   workflows without moving those responsibilities into the core;
