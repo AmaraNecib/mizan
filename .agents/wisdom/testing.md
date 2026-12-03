@@ -77,3 +77,11 @@ Test that a denial from source B overrides a grant from source A, not just withi
 Short real-time sleeps made browser-driver timeout tests sensitive to a busy event loop. The driver accepts an injected clock and timers for bounded waits.
 
 **Always**: use manual timers and deferred promises to trigger timeout and cleanup stages. Assert each asynchronous cleanup finishes before its operation settles.
+
+## Diagnose workspace test failures before changing code
+
+Created: 2026-12-03. Date source: capture date.
+
+The root `bun run test` fans out package suites. Under concurrent browser and compose workloads, existing tests with a 5-second timeout exceeded that budget; the demo suite also needs `BROWSER_EXECUTABLE` set. The same package suites passed when run sequentially with the local Chromium path configured.
+
+**Always**: inspect the failed test and environment first. Run affected packages sequentially to distinguish resource-timeout failures from product regressions, but record a failing root command as failing rather than relabeling the serial run as its result.

@@ -1,11 +1,28 @@
-import { createMizan, evaluate, inspectAccess, toPublic, type AccessInspectionAdapter, type InspectionAction } from "@mizan/core";
+import {
+  createMizan,
+  defineStates,
+  evaluate,
+  inspectAccess,
+  toPublic,
+  type AccessInspectionAdapter,
+  type AccessInspectionOptions,
+  type AccessInspectionReadContext,
+  type AssignmentStates,
+  type AssignmentStatus,
+  type InspectionAction,
+  type ScheduleWindow,
+  type SupportedAssignmentStatuses,
+} from "@mizan/core";
 import { expandRoles } from "@mizan/core/normalization";
 
 function assert(condition: unknown, message: string): asserts condition {
   if (!condition) throw new Error(`Packed core consumer failed: ${message}`);
 }
 
-const codeMapped: AccessInspectionAdapter<"records:read" | "records:manage", "orgId"> = {
+const codeStates = defineStates("ACTIVE", "FUTURE");
+const allStates = defineStates("ACTIVE", "FUTURE", "OUTSIDE_SCHEDULE", "EXPIRED");
+const codeMapped: AccessInspectionAdapter<"records:read" | "records:manage", "orgId", typeof codeStates> = {
+  states: codeStates,
   organizationField: "orgId",
   actionCatalog: ["records:read", "records:manage"],
   roleDefinitions: { kind: "code", definitions: [
@@ -19,32 +36,72 @@ const codeMapped: AccessInspectionAdapter<"records:read" | "records:manage", "or
     ], directEntries: [] };
   },
 };
-let activeFilterClock = Date.parse("2025-06-02T10:00:00.000Z");
-let activeFilterClockCalls = 0;
-const activeFilterMapped: AccessInspectionAdapter<"records:read", "orgId"> = {
+const stateAlias = codeMapped.states;
+const activeState: "active" = stateAlias.ACTIVE;
+const futureState: "future" = stateAlias.FUTURE;
+void activeState;
+void futureState;
+const packedSaraAssignment = {
+  id: "sara-finance-acme",
+  principalId: "p-1",
+  roleName: "reader",
+  scope: { kind: "organization" as const, id: "org-a" },
+  startsAt: "2026-01-08T00:00:00Z",
+  expiresAt: "2026-01-19T09:00:00Z",
+  schedule: { timezone: "UTC", weeks: [{ day: "monday" as const, times: [{ start: "09:00", end: "17:00" }] }] },
+  restrictions: { resource: "invoice", source: "role-assignment" },
+};
+const packedDirectGrant = {
+  id: "direct-future",
+  principalId: "p-1",
+  action: "records:read" as const,
+  effect: "grant" as const,
+  scope: { kind: "global" as const },
+  startsAt: "2026-02-01T00:00:00Z",
+};
+const activeFilterReadContexts: AccessInspectionReadContext<SupportedAssignmentStatuses<typeof allStates>>[] = [];
+const activeFilterMapped: AccessInspectionAdapter<"records:read", "orgId", typeof allStates> = {
+  states: allStates,
   organizationField: "orgId",
   actionCatalog: ["records:read"],
   roleDefinitions: { kind: "code", definitions: [{ name: "reader", actions: [{ action: "records:read" }] }] },
-  async read() {
-    activeFilterClock = Date.parse("2025-06-02T18:00:00.000Z");
-    return { status: "ok", assignments: [
-      { id: "permanent", principalId: "p-1", roleName: "reader", scope: { kind: "organization", id: "org-a" } },
-      { id: "start-inclusive", principalId: "p-1", roleName: "reader", scope: { kind: "organization", id: "org-a" }, startsAt: "2025-06-02T10:00:00.000Z" },
-      { id: "expired", principalId: "p-1", roleName: "reader", scope: { kind: "organization", id: "org-a" }, expiresAt: "2025-06-02T10:00:00.000Z" },
-      { id: "future", principalId: "p-1", roleName: "reader", scope: { kind: "organization", id: "org-a" }, startsAt: "2025-06-02T11:00:00.000Z" },
-      { id: "schedule-open", principalId: "p-1", roleName: "reader", scope: { kind: "organization", id: "org-a" }, schedule: { timezone: "UTC", weeks: [{ day: "monday", times: [{ start: "09:00", end: "17:00" }] }] } },
-      { id: "schedule-closed", principalId: "p-1", roleName: "reader", scope: { kind: "organization", id: "org-a" }, schedule: { timezone: "UTC", weeks: [{ day: "tuesday", times: [{ start: "09:00", end: "17:00" }] }] } },
-      { id: "overlap-unclassified", principalId: "p-1", roleName: "reader", scope: { kind: "organization", id: "org-a" }, startsAt: "2025-06-02T11:00:00.000Z", schedule: { timezone: "UTC", weeks: [{ day: "tuesday", times: [{ start: "09:00", end: "17:00" }] }] } },
-    ], directEntries: [
-      { id: "direct-future", principalId: "p-1", action: "records:read", effect: "grant", scope: { kind: "global" }, startsAt: "2025-06-03T00:00:00.000Z" },
-    ] };
+  async read(_query, context) {
+    activeFilterReadContexts.push(context);
+    return { status: "ok", assignments: [packedSaraAssignment], directEntries: [packedDirectGrant] };
   },
 };
+const futureOnlyStates = defineStates("FUTURE");
+let futureOnlyReads = 0;
+const futureOnlyMapped: AccessInspectionAdapter<"records:read", "orgId", typeof futureOnlyStates> = {
+  ...activeFilterMapped,
+  states: futureOnlyStates,
+  async read() {
+    futureOnlyReads += 1;
+    return { status: "ok", assignments: [packedSaraAssignment], directEntries: [packedDirectGrant] };
+  },
+};
+const unavailableMapped: AccessInspectionAdapter<"records:read", "orgId", typeof allStates> = {
+  ...activeFilterMapped,
+  async read() { return { status: "unavailable" }; },
+};
 if (false) {
-  // @ts-expect-error inactive-status selection is not part of the partial inspection API
-  void inspectAccess(activeFilterMapped, { principalId: "p-1", orgId: "org-a" }, { assignmentStatuses: ["expired"] });
+  // @ts-expect-error this adapter does not advertise expired assignments
+  void inspectAccess(codeMapped, { principalId: "p-1", orgId: "org-a" }, { assignmentStatuses: ["expired"] });
+  // @ts-expect-error helper output exposes only requested canonical properties
+  void stateAlias.EXPIRED;
+  // @ts-expect-error explicit state values remain literal-narrow through the adapter property
+  const invalidStateValue: "expired" = stateAlias.FUTURE;
+  void invalidStateValue;
+  void inspectAccess(codeMapped, { principalId: "p-1", orgId: "org-a" }, { assignmentStatuses: ["future", "active"] });
+  void inspectAccess(activeFilterMapped, { principalId: "p-1", orgId: "org-a" }, { assignmentStatuses: "all-supported" });
+  // @ts-expect-error misspelled state keys are not accepted
+  defineStates("FUTUER");
+  // @ts-expect-error a status must be selected as a supported array item or all-supported
+  void inspectAccess(codeMapped, { principalId: "p-1", orgId: "org-a" }, { assignmentStatuses: "expired" });
 }
-const storedMapped: AccessInspectionAdapter<"records:read" | "records:manage", "workspaceId"> = {
+const storedStates = defineStates("ACTIVE");
+const storedMapped: AccessInspectionAdapter<"records:read" | "records:manage", "workspaceId", typeof storedStates> = {
+  states: storedStates,
   organizationField: "workspaceId",
   actionCatalog: ["records:read", "records:manage"],
   roleDefinitions: { kind: "stored" },
@@ -53,11 +110,33 @@ const storedMapped: AccessInspectionAdapter<"records:read" | "records:manage", "
   },
 };
 if (false) {
-  // @ts-expect-error a tenant-bound adapter requires its host-defined scope field
+  // @ts-expect-error a tenant-bound adapter requires its host-defined scope field; this is not an all-organizations query
   void inspectAccess(codeMapped, { principalId: "p-1" });
 }
+const { states: _missingStates, ...withoutStates } = codeMapped;
+void _missingStates;
+// @ts-expect-error every adapter must declare its supported states
+const invalidMissingStates: AccessInspectionAdapter<"records:read" | "records:manage", "orgId", typeof codeStates> = withoutStates;
+void invalidMissingStates;
+
+function inspectWith<States extends AssignmentStates>(
+  adapter: AccessInspectionAdapter<"records:read" | "records:manage", "orgId", States>,
+  options: AccessInspectionOptions<SupportedAssignmentStatuses<States>>,
+) {
+  return inspectAccess(adapter, { principalId: "p-1", orgId: "org-a" }, options);
+}
+if (false) {
+  // @ts-expect-error the generic wrapper preserves codeMapped's active/future state subset
+  void inspectWith(codeMapped, { assignmentStatuses: ["expired"] });
+}
+// Widening to AssignmentStates loses the adapter's subset and cannot prove EXPIRED unsupported.
+const widenedAdapter: AccessInspectionAdapter<"records:read" | "records:manage", "orgId", AssignmentStates> = codeMapped;
+const widenedOptions: AccessInspectionOptions<SupportedAssignmentStatuses<AssignmentStates>> = { assignmentStatuses: ["expired"] };
+void widenedAdapter;
+void widenedOptions;
+
 // @ts-expect-error the adapter action catalog cannot be narrowed to a different catalog
-const invalidAction: AccessInspectionAdapter<"records:read", "orgId"> = { ...codeMapped };
+const invalidAction: AccessInspectionAdapter<"records:read", "orgId", typeof codeStates> = { ...codeMapped };
 void invalidAction;
 // @ts-expect-error role-definition actions cannot carry direct-entry identity fields
 const invalidRoleAction: InspectionAction<"records:read"> = { action: "records:read", effect: "grant" };
@@ -94,20 +173,61 @@ export async function run(): Promise<void> {
       inspection.report.directAllows = [];
     }
   }
-  const activeReport = await inspectAccess(activeFilterMapped, { principalId: "p-1", orgId: "org-a" }, { now: () => {
-    activeFilterClockCalls += 1;
-    return activeFilterClock;
-  } });
-  assert(activeReport.status === "ok", "active-only packed inspection returns a complete report");
-  if (activeReport.status === "ok") {
-    assert(activeFilterClockCalls === 1, "packed inspection captures the injected instant once before read");
-    assert(activeReport.report.roleAssignments.map(({ id }) => id).join(",") === "permanent,start-inclusive,schedule-open",
-      "packed inspection includes active rows and excludes expired, future, closed-schedule, and unclassified overlap rows");
-    assert(activeReport.report.directAllows.length === 1 && activeReport.report.directAllows[0]?.id === "direct-future",
-      "default active filtering leaves direct-entry report behavior unchanged");
-    assert(activeReport.report.directDenies.length === 0 && Object.keys(activeReport.report).sort().join(",") === "directAllows,directDenies,roleAssignments",
-      "active-only report preserves all report arrays and its existing shape");
+  const transitions: readonly [string, AssignmentStatus, ScheduleWindow][] = [
+    ["2026-01-07T12:00:00Z", "future", "closed"],
+    ["2026-01-09T12:00:00Z", "outside-schedule", "closed"],
+    ["2026-01-12T10:00:00Z", "active", "open"],
+    ["2026-01-19T09:00:00Z", "expired", "open"],
+    ["2026-01-23T12:00:00Z", "expired", "closed"],
+    ["2026-01-26T10:00:00Z", "expired", "open"],
+  ];
+  for (let index = 0; index < transitions.length; index += 1) {
+    const [at, expectedStatus, expectedWindow] = transitions[index]!;
+    let clockCalls = 0;
+    const result = await inspectAccess(activeFilterMapped, { principalId: "p-1", orgId: "org-a" }, {
+      now: () => { clockCalls += 1; return Date.parse(at); },
+      assignmentStatuses: "all-supported",
+    });
+    assert(result.status === "ok", "packed all-supported inspection returns a complete report");
+    if (result.status === "ok") {
+      const [row] = result.report.roleAssignments;
+      assert(result.report.roleAssignments.length === 1 && row?.id === "sara-finance-acme" && row.assignmentStatus === expectedStatus && row.scheduleWindow === expectedWindow,
+        `packed status transition at ${at} is exact`);
+      assert(row.startsAt === "2026-01-08T00:00:00Z" && row.expiresAt === "2026-01-19T09:00:00Z" && row.restrictions?.source === "role-assignment",
+        "packed report preserves original assignment bounds and restrictions");
+      assert(result.report.directAllows.length === 1 && result.report.directAllows[0]?.id === "direct-future" && result.report.directDenies.length === 0,
+        "assignment selection does not filter direct entries");
+      assert(Object.keys(result.report).sort().join(",") === "directAllows,directDenies,roleAssignments",
+        "packed report keeps all arrays and its existing top-level shape");
+    }
+    const context = activeFilterReadContexts[index];
+    assert(clockCalls === 1 && context?.instant === Date.parse(at), "packed read receives the one captured epoch instant");
+    assert(context?.assignmentStatuses.join(",") === "active,future,outside-schedule,expired", "all-supported means exactly the adapter's advertised states");
+    assert(Object.isFrozen(context) && Object.isFrozen(context?.assignmentStatuses), "packed read context and selection are immutable");
   }
+
+  const defaultFuture = await inspectAccess(activeFilterMapped, { principalId: "p-1", orgId: "org-a" }, { now: () => Date.parse("2026-01-07T12:00:00Z") });
+  assert(defaultFuture.status === "ok" && defaultFuture.report.roleAssignments.length === 0 && defaultFuture.report.directAllows.length === 1,
+    "omitted selection means active only and leaves direct entries alone");
+  const selectedFuture = await inspectAccess(activeFilterMapped, { principalId: "p-1", orgId: "org-a" }, {
+    now: () => Date.parse("2026-01-07T12:00:00Z"), assignmentStatuses: ["future"],
+  });
+  assert(selectedFuture.status === "ok" && selectedFuture.report.roleAssignments[0]?.assignmentStatus === "future",
+    "a supported singleton selection returns the matching inactive assignment");
+  const unsupportedDefault = await inspectAccess(futureOnlyMapped, { principalId: "p-1", orgId: "org-a" }, { now: () => Date.parse("2026-01-07T12:00:00Z") });
+  assert(unsupportedDefault.status === "unsupported" && futureOnlyReads === 0,
+    "a missing ACTIVE capability is unsupported before read, never widened");
+  const uncheckedInspect = inspectAccess as unknown as (adapter: unknown, query: unknown, options: unknown) => Promise<unknown>;
+  const unsupportedSelection = await uncheckedInspect(futureOnlyMapped, { principalId: "p-1", orgId: "org-a" }, {
+    now: () => Date.parse("2026-01-07T12:00:00Z"), assignmentStatuses: ["expired"],
+  });
+  assert(typeof unsupportedSelection === "object" && unsupportedSelection !== null &&
+    "status" in unsupportedSelection && unsupportedSelection.status === "unsupported" && futureOnlyReads === 0,
+    "a valid but unadvertised status selection is unsupported before read");
+  const unavailable = await inspectAccess(unavailableMapped, { principalId: "p-1", orgId: "org-a" }, {
+    now: () => Date.parse("2026-01-12T10:00:00Z"), assignmentStatuses: ["active"],
+  });
+  assert(unavailable.status === "unavailable" && !("report" in unavailable), "unavailable inspection never returns a partial report");
   const stored = await inspectAccess(storedMapped, { principalId: "p-1", workspaceId: "org-a" });
   assert(stored.status === "ok" && stored.report.directDenies.length === 0, "stored definitions support the required host scope");
 

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { evaluate } from "../src/direct-evaluation.js";
-import { inspectAccess, type AccessInspectionAdapter } from "../src/access-inspection.js";
+import { defineStates, inspectAccess, type AccessInspectionAdapter, type AssignmentStates } from "../src/access-inspection.js";
 import { handleInspectionRequest } from "./fixtures/access-inspection-host.js";
 
 const definitions = [{ name: "finance", actions: [
@@ -9,20 +9,23 @@ const definitions = [{ name: "finance", actions: [
 ] }] as const;
 
 const fixedInspectionInstant = Date.parse("2025-06-02T10:00:00.000Z");
+const testAssignmentStates = defineStates("ACTIVE", "FUTURE", "OUTSIDE_SCHEDULE", "EXPIRED");
+type TestAccessInspectionAdapter = AccessInspectionAdapter<"invoice:approve" | "invoice:read", "orgId", typeof testAssignmentStates>;
 
-function inspectAt<Action extends string, OrganizationField extends string>(
-  source: AccessInspectionAdapter<Action, OrganizationField>,
+function inspectAt<Action extends string, OrganizationField extends string, States extends AssignmentStates>(
+  source: AccessInspectionAdapter<Action, OrganizationField, States>,
   query: { readonly principalId: string } & Record<OrganizationField, string>,
   now: () => number,
 ) {
   return inspectAccess(source, query, { now });
 }
 
-function adapter(overrides: Partial<AccessInspectionAdapter<"invoice:approve" | "invoice:read", "orgId">> = {}) {
+function adapter(overrides: Partial<Omit<TestAccessInspectionAdapter, "states">> = {}) {
   return {
     organizationField: "orgId",
     actionCatalog: ["invoice:approve", "invoice:read", "invoice:delete"],
     roleDefinitions: { kind: "stored" },
+    states: testAssignmentStates,
     async read() {
       return {
         status: "ok" as const,
@@ -40,7 +43,7 @@ function adapter(overrides: Partial<AccessInspectionAdapter<"invoice:approve" | 
       };
     },
     ...overrides,
-  } satisfies AccessInspectionAdapter<"invoice:approve" | "invoice:read", "orgId">;
+  } satisfies TestAccessInspectionAdapter;
 }
 
 describe("inspectAccess", () => {
@@ -672,8 +675,9 @@ describe("inspectAccess", () => {
   });
 
   it("rejects a scope-field collision and refuses undeclared adapter metadata", async () => {
-    const collision: AccessInspectionAdapter<"invoice:approve", "principalId"> = {
+    const collision: AccessInspectionAdapter<"invoice:approve", "principalId", typeof testAssignmentStates> = {
       organizationField: "principalId",
+      states: testAssignmentStates,
       actionCatalog: ["invoice:approve"],
       roleDefinitions: { kind: "stored" },
       async read() { return { status: "ok", assignments: [], directEntries: [], roleDefinitions: [] }; },
