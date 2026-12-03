@@ -68,6 +68,12 @@ The memory adapter returns `SourceOutcome` with facts only — no `decision` fie
 
 **Always**: Verify adapters return facts, not decisions. Test that `"decision" in outcome` is false.
 
+## Validate and project adapter inspection data (🟠 Major)
+
+TypeScript adapter types do not validate values read from storage. A malformed timestamp can pass as a string, and spreading a database row into a public report can expose internal columns.
+
+**Always**: Validate dates and scopes at the runtime seam. Reject undeclared row fields or construct reports from an explicit allowlist.
+
 ## Copy validated data without changing its meaning
 
 Created: 2026-11-28. Date source: first recorded on develop at `c1cabaa`. Reviewed: 2026-12-01.
