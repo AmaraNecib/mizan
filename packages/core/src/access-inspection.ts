@@ -360,8 +360,11 @@ function captureInspectionInstant(options?: { readonly now?: () => number }): nu
   if (options !== undefined && optionRecord === undefined) {
     contractFault("inspection options must be a plain data object containing only now");
   }
-  const clock = optionRecord?.now ?? Date.now;
-  if (typeof clock !== "function") contractFault("inspection clock must be a function");
+  const configuredClock: unknown = optionRecord?.now;
+  if (configuredClock !== undefined && typeof configuredClock !== "function") {
+    contractFault("inspection clock must be a function");
+  }
+  const clock = configuredClock === undefined ? Date.now : configuredClock;
   const instant: unknown = clock();
   if (!Number.isSafeInteger(instant) || !Number.isFinite(new Date(instant as number).getTime())) {
     contractFault("inspection clock must return a safe integer epoch timestamp within the Date range");

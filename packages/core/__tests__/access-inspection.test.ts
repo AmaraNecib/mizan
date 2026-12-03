@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { describe, expect, it } from "bun:test";
 import { evaluate } from "../src/direct-evaluation.js";
 import { inspectAccess, type AccessInspectionAdapter } from "../src/access-inspection.js";
 import { handleInspectionRequest } from "./fixtures/access-inspection-host.js";
@@ -8,10 +8,7 @@ const definitions = [{ name: "finance", actions: [
   { action: "invoice:delete", scope: { kind: "organization" as const, id: "beta" } },
 ] }] as const;
 
-const originalDateNow = Date.now;
 const fixedInspectionInstant = Date.parse("2025-06-02T10:00:00.000Z");
-beforeEach(() => { Date.now = () => fixedInspectionInstant; });
-afterEach(() => { Date.now = originalDateNow; });
 
 function inspectAt<Action extends string, OrganizationField extends string>(
   source: AccessInspectionAdapter<Action, OrganizationField>,
@@ -48,7 +45,7 @@ function adapter(overrides: Partial<AccessInspectionAdapter<"invoice:approve" | 
 
 describe("inspectAccess", () => {
   it("returns a scoped read-only report with original origins, identity, and restrictions", async () => {
-    const report = await inspectAccess(adapter(), { principalId: "sara", orgId: "acme" });
+    const report = await inspectAccess(adapter(), { principalId: "sara", orgId: "acme" }, { now: () => fixedInspectionInstant });
     expect(report.status).toBe("ok");
     if (report.status !== "ok") throw new Error("expected complete report");
     expect(report.report.roleAssignments).toHaveLength(2);
@@ -69,6 +66,7 @@ describe("inspectAccess", () => {
         status: "ok",
         assignments: [
           { id: "permanent", principalId: "sara", roleName: "finance", scope: { kind: "organization", id: "acme" } },
+          { id: "start-inclusive", principalId: "sara", roleName: "finance", scope: { kind: "organization", id: "acme" }, startsAt: "2025-06-02T10:00:00.000Z" },
           { id: "future", principalId: "sara", roleName: "finance", scope: { kind: "organization", id: "acme" }, startsAt: "2025-06-02T11:00:00.000Z" },
           { id: "expired", principalId: "sara", roleName: "finance", scope: { kind: "organization", id: "acme" }, expiresAt: "2025-06-02T10:00:00.000Z" },
           { id: "schedule-open", principalId: "sara", roleName: "finance", scope: { kind: "organization", id: "acme" }, schedule: { timezone: "UTC", weeks: [{ day: "monday", times: [{ start: "09:00", end: "17:00" }] }] } },
@@ -81,7 +79,7 @@ describe("inspectAccess", () => {
     } }), { principalId: "sara", orgId: "acme" }, () => fixedInspectionInstant);
     expect(result.status).toBe("ok");
     if (result.status !== "ok") throw new Error("expected complete report");
-    expect(result.report.roleAssignments.map(({ id }) => id)).toEqual(["permanent", "schedule-open"]);
+    expect(result.report.roleAssignments.map(({ id }) => id)).toEqual(["permanent", "start-inclusive", "schedule-open"]);
     expect(result.report.directAllows).toEqual([]);
     expect(result.report.directDenies).toEqual([]);
   });
@@ -130,6 +128,32 @@ describe("inspectAccess", () => {
         .rejects.toThrow(/clock|instant|timestamp/i);
       expect(invalidClockReads).toBe(0);
     }
+
+    for (const invalidNow of [null, "not a clock"]) {
+      let invalidOptionReads = 0;
+      const invalidOptionSource = adapter({ async read() {
+        invalidOptionReads += 1;
+        return { status: "ok", assignments: [], directEntries: [], roleDefinitions: [] };
+      } });
+      await expect(inspectAccess(invalidOptionSource, { principalId: "sara", orgId: "acme" }, { now: invalidNow } as never))
+        .rejects.toThrow(/clock/i);
+      expect(invalidOptionReads).toBe(0);
+    }
+
+    let getterCalls = 0;
+    let getterOptionReads = 0;
+    const getterOptionSource = adapter({ async read() {
+      getterOptionReads += 1;
+      return { status: "ok", assignments: [], directEntries: [], roleDefinitions: [] };
+    } });
+    const getterOptions = Object.defineProperty({}, "now", { enumerable: true, get() {
+      getterCalls += 1;
+      return () => fixedInspectionInstant;
+    } });
+    await expect(inspectAccess(getterOptionSource, { principalId: "sara", orgId: "acme" }, getterOptions as never))
+      .rejects.toThrow(/options|data object/i);
+    expect(getterOptionReads).toBe(0);
+    expect(getterCalls).toBe(0);
   });
 
   it("uses inclusive schedule starts and exclusive schedule ends for active filtering", async () => {

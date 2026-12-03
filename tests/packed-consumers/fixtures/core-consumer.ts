@@ -19,6 +19,31 @@ const codeMapped: AccessInspectionAdapter<"records:read" | "records:manage", "or
     ], directEntries: [] };
   },
 };
+let activeFilterClock = Date.parse("2025-06-02T10:00:00.000Z");
+let activeFilterClockCalls = 0;
+const activeFilterMapped: AccessInspectionAdapter<"records:read", "orgId"> = {
+  organizationField: "orgId",
+  actionCatalog: ["records:read"],
+  roleDefinitions: { kind: "code", definitions: [{ name: "reader", actions: [{ action: "records:read" }] }] },
+  async read() {
+    activeFilterClock = Date.parse("2025-06-02T18:00:00.000Z");
+    return { status: "ok", assignments: [
+      { id: "permanent", principalId: "p-1", roleName: "reader", scope: { kind: "organization", id: "org-a" } },
+      { id: "start-inclusive", principalId: "p-1", roleName: "reader", scope: { kind: "organization", id: "org-a" }, startsAt: "2025-06-02T10:00:00.000Z" },
+      { id: "expired", principalId: "p-1", roleName: "reader", scope: { kind: "organization", id: "org-a" }, expiresAt: "2025-06-02T10:00:00.000Z" },
+      { id: "future", principalId: "p-1", roleName: "reader", scope: { kind: "organization", id: "org-a" }, startsAt: "2025-06-02T11:00:00.000Z" },
+      { id: "schedule-open", principalId: "p-1", roleName: "reader", scope: { kind: "organization", id: "org-a" }, schedule: { timezone: "UTC", weeks: [{ day: "monday", times: [{ start: "09:00", end: "17:00" }] }] } },
+      { id: "schedule-closed", principalId: "p-1", roleName: "reader", scope: { kind: "organization", id: "org-a" }, schedule: { timezone: "UTC", weeks: [{ day: "tuesday", times: [{ start: "09:00", end: "17:00" }] }] } },
+      { id: "overlap-unclassified", principalId: "p-1", roleName: "reader", scope: { kind: "organization", id: "org-a" }, startsAt: "2025-06-02T11:00:00.000Z", schedule: { timezone: "UTC", weeks: [{ day: "tuesday", times: [{ start: "09:00", end: "17:00" }] }] } },
+    ], directEntries: [
+      { id: "direct-future", principalId: "p-1", action: "records:read", effect: "grant", scope: { kind: "global" }, startsAt: "2025-06-03T00:00:00.000Z" },
+    ] };
+  },
+};
+if (false) {
+  // @ts-expect-error inactive-status selection is not part of the partial inspection API
+  void inspectAccess(activeFilterMapped, { principalId: "p-1", orgId: "org-a" }, { assignmentStatuses: ["expired"] });
+}
 const storedMapped: AccessInspectionAdapter<"records:read" | "records:manage", "workspaceId"> = {
   organizationField: "workspaceId",
   actionCatalog: ["records:read", "records:manage"],
@@ -68,6 +93,20 @@ export async function run(): Promise<void> {
       // @ts-expect-error complete success reports expose readonly arrays
       inspection.report.directAllows = [];
     }
+  }
+  const activeReport = await inspectAccess(activeFilterMapped, { principalId: "p-1", orgId: "org-a" }, { now: () => {
+    activeFilterClockCalls += 1;
+    return activeFilterClock;
+  } });
+  assert(activeReport.status === "ok", "active-only packed inspection returns a complete report");
+  if (activeReport.status === "ok") {
+    assert(activeFilterClockCalls === 1, "packed inspection captures the injected instant once before read");
+    assert(activeReport.report.roleAssignments.map(({ id }) => id).join(",") === "permanent,start-inclusive,schedule-open",
+      "packed inspection includes active rows and excludes expired, future, closed-schedule, and unclassified overlap rows");
+    assert(activeReport.report.directAllows.length === 1 && activeReport.report.directAllows[0]?.id === "direct-future",
+      "default active filtering leaves direct-entry report behavior unchanged");
+    assert(activeReport.report.directDenies.length === 0 && Object.keys(activeReport.report).sort().join(",") === "directAllows,directDenies,roleAssignments",
+      "active-only report preserves all report arrays and its existing shape");
   }
   const stored = await inspectAccess(storedMapped, { principalId: "p-1", workspaceId: "org-a" });
   assert(stored.status === "ok" && stored.report.directDenies.length === 0, "stored definitions support the required host scope");
