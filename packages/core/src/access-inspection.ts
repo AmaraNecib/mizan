@@ -1,4 +1,5 @@
 import type { RecurringSchedule } from "./index.js";
+import { normalizeSchedules, scheduleMatches } from "./recurring-time.js";
 
 export type InspectionScope =
   | { readonly kind: "global" }
@@ -354,6 +355,30 @@ function validateAssignment(value: unknown): value is InspectionRoleAssignment {
     (assignment.restrictions === undefined || copiedRestrictions(assignment.restrictions) !== undefined);
 }
 
+function captureInspectionInstant(options?: { readonly now?: () => number }): number {
+  const optionRecord = options === undefined ? undefined : dataRecord(options, ["now"]);
+  if (options !== undefined && optionRecord === undefined) {
+    contractFault("inspection options must be a plain data object containing only now");
+  }
+  const clock = optionRecord?.now ?? Date.now;
+  if (typeof clock !== "function") contractFault("inspection clock must be a function");
+  const instant: unknown = clock();
+  if (!Number.isSafeInteger(instant) || !Number.isFinite(new Date(instant as number).getTime())) {
+    contractFault("inspection clock must return a safe integer epoch timestamp within the Date range");
+  }
+  return instant as number;
+}
+
+function assignmentIsActive(assignment: InspectionRoleAssignment, instant: number): boolean {
+  if (assignment.startsAt !== undefined && instant < timestampValue(assignment.startsAt)) return false;
+  if (assignment.expiresAt !== undefined && instant >= timestampValue(assignment.expiresAt)) return false;
+  const schedules = normalizeSchedules(
+    assignment.schedule === undefined ? undefined : [assignment.schedule],
+    contractFault,
+  );
+  return scheduleMatches(schedules, instant, contractFault);
+}
+
 function accountReportEnvelope(budget: CopyBudget): void {
   const keys = ["status", "report", "roleAssignments", "directAllows", "directDenies"];
   const text = keys.reduce((total, key) => total + key.length, 0);
@@ -392,6 +417,7 @@ function validateEntry<Action extends string>(value: unknown): value is Inspecti
 export async function inspectAccess<Action extends string, OrganizationField extends string>(
   adapter: AccessInspectionAdapter<Action, OrganizationField>,
   query: { readonly principalId: string } & Record<OrganizationField, string>,
+  options?: { readonly now?: () => number },
 ): Promise<AccessInspectionResult<Action>> {
   if (!adapter || typeof adapter.read !== "function" || typeof adapter.organizationField !== "string" || adapter.organizationField === "principalId" ||
     !query || typeof query.principalId !== "string" || query.principalId.length === 0 ||
@@ -399,6 +425,7 @@ export async function inspectAccess<Action extends string, OrganizationField ext
     contractFault("adapter organization field must differ from principalId, and required principal/organization query values must be valid");
   }
 
+  const inspectionInstant = captureInspectionInstant(options);
   const inspectionBudget = createCopyBudget({
     nodes: MAX_INSPECTION_NODES,
     entries: MAX_INSPECTION_ENTRIES,
@@ -477,6 +504,7 @@ export async function inspectAccess<Action extends string, OrganizationField ext
     seenAssignmentIds.add(assignment.id);
     const role = definitionByName.get(assignment.roleName);
     if (!role) contractFault(`missing role definition for ${assignment.roleName}`);
+    if (!assignmentIsActive(assignment, inspectionInstant)) continue;
     const actions = role.applicableActions;
     accountReportArrayItem(inspectionBudget, "role assignments");
     assignments.push(copyInspectionAssignment(assignment, actions, inspectionBudget));
