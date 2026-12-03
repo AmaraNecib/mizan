@@ -67,13 +67,18 @@ describe("inspectAccess", () => {
     expect(result.report.roleAssignments[0]?.actions[0]?.schedule).toEqual({ timezone: "UTC", dates: [{ date: "2025-01-01", times: [] }] });
 
     const codeOwned = await inspectAccess(adapter({
-      roleDefinitions: { kind: "code", definitions: [{ name: "finance", actions: [{ action: "invoice:approve", expiresAt: undefined }] }] },
+      roleDefinitions: { kind: "code", definitions: [{ name: "finance", actions: [{ action: "invoice:approve", expiresAt: undefined, schedule: { timezone: "UTC", weeks: [{ day: "monday", times: [] }], dates: undefined } }] }] },
       async read() {
         return { status: "ok", assignments: [{ id: "code-a", principalId: "sara", roleName: "finance", scope: { kind: "organization", id: "acme" } }], directEntries: [] };
       },
     }), { principalId: "sara", orgId: "acme" });
     expect(codeOwned).toMatchObject({ status: "ok", report: { roleAssignments: [{ id: "code-a", actions: [{ action: "invoice:approve" }] }] } });
-    if (codeOwned.status === "ok") expect(codeOwned.report.roleAssignments[0]?.actions[0]).not.toHaveProperty("expiresAt");
+    if (codeOwned.status === "ok") {
+      const action = codeOwned.report.roleAssignments[0]?.actions[0];
+      expect(action).not.toHaveProperty("expiresAt");
+      expect(action?.schedule).toEqual({ timezone: "UTC", weeks: [{ day: "monday", times: [] }] });
+      expect(action?.schedule).not.toHaveProperty("dates");
+    }
 
     const invalidRestriction = adapter({ async read() {
       return { status: "ok", assignments: [], directEntries: [{
