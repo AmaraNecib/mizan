@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { evaluate } from "../src/direct-evaluation.js";
-import { inspectAccess, type AccessInspectionAdapter } from "../src/access-inspection.js";
+import { defineStates, inspectAccess, type AccessInspectionAdapter, type AssignmentStates } from "../src/access-inspection.js";
 import { handleInspectionRequest } from "./fixtures/access-inspection-host.js";
 
 const definitions = [{ name: "finance", actions: [
@@ -8,11 +8,24 @@ const definitions = [{ name: "finance", actions: [
   { action: "invoice:delete", scope: { kind: "organization" as const, id: "beta" } },
 ] }] as const;
 
-function adapter(overrides: Partial<AccessInspectionAdapter<"invoice:approve" | "invoice:read", "orgId">> = {}) {
+const fixedInspectionInstant = Date.parse("2025-06-02T10:00:00.000Z");
+const testAssignmentStates = defineStates("ACTIVE", "FUTURE", "OUTSIDE_SCHEDULE", "EXPIRED");
+type TestAccessInspectionAdapter = AccessInspectionAdapter<"invoice:approve" | "invoice:read", "orgId", typeof testAssignmentStates>;
+
+function inspectAt<Action extends string, OrganizationField extends string, States extends AssignmentStates>(
+  source: AccessInspectionAdapter<Action, OrganizationField, States>,
+  query: { readonly principalId: string } & Record<OrganizationField, string>,
+  now: () => number,
+) {
+  return inspectAccess(source, query, { now });
+}
+
+function adapter(overrides: Partial<Omit<TestAccessInspectionAdapter, "states">> = {}) {
   return {
     organizationField: "orgId",
     actionCatalog: ["invoice:approve", "invoice:read", "invoice:delete"],
     roleDefinitions: { kind: "stored" },
+    states: testAssignmentStates,
     async read() {
       return {
         status: "ok" as const,
@@ -30,12 +43,12 @@ function adapter(overrides: Partial<AccessInspectionAdapter<"invoice:approve" | 
       };
     },
     ...overrides,
-  } satisfies AccessInspectionAdapter<"invoice:approve" | "invoice:read", "orgId">;
+  } satisfies TestAccessInspectionAdapter;
 }
 
 describe("inspectAccess", () => {
   it("returns a scoped read-only report with original origins, identity, and restrictions", async () => {
-    const report = await inspectAccess(adapter(), { principalId: "sara", orgId: "acme" });
+    const report = await inspectAccess(adapter(), { principalId: "sara", orgId: "acme" }, { now: () => fixedInspectionInstant });
     expect(report.status).toBe("ok");
     if (report.status !== "ok") throw new Error("expected complete report");
     expect(report.report.roleAssignments).toHaveLength(2);
@@ -48,6 +61,123 @@ describe("inspectAccess", () => {
     expect(report.report.directDenies[0]).toMatchObject({ id: "d2", scope: { kind: "organization", id: "acme" }, expiresAt: "2025-12-31T23:59:59Z", schedule: { timezone: "UTC" } });
     expect(Object.isFrozen(report.report.roleAssignments)).toBe(true);
     expect(report.report.directAllows).not.toContainEqual(expect.objectContaining({ id: "d2" }));
+  });
+
+  it("returns only assignments active at one captured instant by bounds and recurring schedule", async () => {
+    const result = await inspectAt(adapter({ async read() {
+      return {
+        status: "ok",
+        assignments: [
+          { id: "permanent", principalId: "sara", roleName: "finance", scope: { kind: "organization", id: "acme" } },
+          { id: "start-inclusive", principalId: "sara", roleName: "finance", scope: { kind: "organization", id: "acme" }, startsAt: "2025-06-02T10:00:00.000Z" },
+          { id: "future", principalId: "sara", roleName: "finance", scope: { kind: "organization", id: "acme" }, startsAt: "2025-06-02T11:00:00.000Z" },
+          { id: "expired", principalId: "sara", roleName: "finance", scope: { kind: "organization", id: "acme" }, expiresAt: "2025-06-02T10:00:00.000Z" },
+          { id: "schedule-open", principalId: "sara", roleName: "finance", scope: { kind: "organization", id: "acme" }, schedule: { timezone: "UTC", weeks: [{ day: "monday", times: [{ start: "09:00", end: "17:00" }] }] } },
+          { id: "schedule-closed", principalId: "sara", roleName: "finance", scope: { kind: "organization", id: "acme" }, schedule: { timezone: "UTC", weeks: [{ day: "tuesday", times: [{ start: "09:00", end: "17:00" }] }] } },
+          { id: "overlap-inactive", principalId: "sara", roleName: "finance", scope: { kind: "organization", id: "acme" }, startsAt: "2025-06-02T11:00:00.000Z", schedule: { timezone: "UTC", weeks: [{ day: "tuesday", times: [{ start: "09:00", end: "17:00" }] }] } },
+        ],
+        directEntries: [],
+        roleDefinitions: definitions,
+      };
+    } }), { principalId: "sara", orgId: "acme" }, () => fixedInspectionInstant);
+    expect(result.status).toBe("ok");
+    if (result.status !== "ok") throw new Error("expected complete report");
+    expect(result.report.roleAssignments.map(({ id }) => id)).toEqual(["permanent", "start-inclusive", "schedule-open"]);
+    expect(result.report.directAllows).toEqual([]);
+    expect(result.report.directDenies).toEqual([]);
+  });
+
+  it("returns a successful empty report when assignments exist but none are active", async () => {
+    const result = await inspectAt(adapter({ async read() {
+      return {
+        status: "ok",
+        assignments: [{ id: "future", principalId: "sara", roleName: "finance", scope: { kind: "organization", id: "acme" }, startsAt: "2025-06-02T11:00:00.000Z" }],
+        directEntries: [],
+        roleDefinitions: definitions,
+      };
+    } }), { principalId: "sara", orgId: "acme" }, () => fixedInspectionInstant);
+    expect(result).toEqual({ status: "ok", report: { roleAssignments: [], directAllows: [], directDenies: [] } });
+  });
+
+  it("captures the clock once before read and rejects invalid clocks before reading", async () => {
+    let clockCalls = 0;
+    let reads = 0;
+    let clockValue = fixedInspectionInstant;
+    const source = adapter({ async read() {
+      reads += 1;
+      clockValue = Date.parse("2025-06-02T18:00:00.000Z");
+      return {
+        status: "ok",
+        assignments: [{ id: "scheduled", principalId: "sara", roleName: "finance", scope: { kind: "organization", id: "acme" }, schedule: { timezone: "UTC", weeks: [{ day: "monday", times: [{ start: "09:00", end: "17:00" }] }] } }],
+        directEntries: [],
+        roleDefinitions: definitions,
+      };
+    } });
+    const result = await inspectAt(source, { principalId: "sara", orgId: "acme" }, () => {
+      clockCalls += 1;
+      return clockValue;
+    });
+    expect(clockCalls).toBe(1);
+    expect(reads).toBe(1);
+    expect(result).toMatchObject({ status: "ok", report: { roleAssignments: [{ id: "scheduled" }] } });
+
+    for (const value of [Number.NaN, 1.5, Number.MAX_SAFE_INTEGER]) {
+      let invalidClockReads = 0;
+      const invalidClockSource = adapter({ async read() {
+        invalidClockReads += 1;
+        return { status: "ok", assignments: [], directEntries: [], roleDefinitions: [] };
+      } });
+      await expect(inspectAt(invalidClockSource, { principalId: "sara", orgId: "acme" }, () => value))
+        .rejects.toThrow(/clock|instant|timestamp/i);
+      expect(invalidClockReads).toBe(0);
+    }
+
+    for (const invalidNow of [null, "not a clock"]) {
+      let invalidOptionReads = 0;
+      const invalidOptionSource = adapter({ async read() {
+        invalidOptionReads += 1;
+        return { status: "ok", assignments: [], directEntries: [], roleDefinitions: [] };
+      } });
+      await expect(inspectAccess(invalidOptionSource, { principalId: "sara", orgId: "acme" }, { now: invalidNow } as never))
+        .rejects.toThrow(/clock/i);
+      expect(invalidOptionReads).toBe(0);
+    }
+
+    let getterCalls = 0;
+    let getterOptionReads = 0;
+    const getterOptionSource = adapter({ async read() {
+      getterOptionReads += 1;
+      return { status: "ok", assignments: [], directEntries: [], roleDefinitions: [] };
+    } });
+    const getterOptions = Object.defineProperty({}, "now", { enumerable: true, get() {
+      getterCalls += 1;
+      return () => fixedInspectionInstant;
+    } });
+    await expect(inspectAccess(getterOptionSource, { principalId: "sara", orgId: "acme" }, getterOptions as never))
+      .rejects.toThrow(/options|data object/i);
+    expect(getterOptionReads).toBe(0);
+    expect(getterCalls).toBe(0);
+  });
+
+  it("uses inclusive schedule starts and exclusive schedule ends for active filtering", async () => {
+    const timedSchedule = (at: string) => inspectAt(adapter({ async read() {
+      return {
+        status: "ok",
+        assignments: [{ id: "window", principalId: "sara", roleName: "finance", scope: { kind: "organization", id: "acme" }, schedule: { timezone: "UTC", weeks: [{ day: "monday", times: [{ start: "09:00", end: "17:00" }] }] } }],
+        directEntries: [],
+        roleDefinitions: definitions,
+      };
+    } }), { principalId: "sara", orgId: "acme" }, () => Date.parse(at));
+    for (const [at, active] of [
+      ["2025-06-02T09:00:00.000Z", true],
+      ["2025-06-02T16:59:59.999Z", true],
+      ["2025-06-02T17:00:00.000Z", false],
+    ] as const) {
+      const result = await timedSchedule(at);
+      expect(result.status).toBe("ok");
+      if (result.status !== "ok") throw new Error("expected complete report");
+      expect(result.report.roleAssignments.map(({ id }) => id)).toEqual(active ? ["window"] : []);
+    }
   });
 
   it("treats undefined declared optional fields as absent without weakening nested validation", async () => {
@@ -545,8 +675,9 @@ describe("inspectAccess", () => {
   });
 
   it("rejects a scope-field collision and refuses undeclared adapter metadata", async () => {
-    const collision: AccessInspectionAdapter<"invoice:approve", "principalId"> = {
+    const collision: AccessInspectionAdapter<"invoice:approve", "principalId", typeof testAssignmentStates> = {
       organizationField: "principalId",
+      states: testAssignmentStates,
       actionCatalog: ["invoice:approve"],
       roleDefinitions: { kind: "stored" },
       async read() { return { status: "ok", assignments: [], directEntries: [], roleDefinitions: [] }; },

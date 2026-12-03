@@ -1,4 +1,62 @@
 import type { RecurringSchedule } from "./index.js";
+import { normalizeSchedules, scheduleMatches } from "./recurring-time.js";
+
+export type AssignmentStatus = "active" | "future" | "outside-schedule" | "expired";
+export type ScheduleWindow = "open" | "closed";
+export type AssignmentStatusName = "ACTIVE" | "FUTURE" | "OUTSIDE_SCHEDULE" | "EXPIRED";
+
+type AssignmentStatusByName = {
+  readonly ACTIVE: "active";
+  readonly FUTURE: "future";
+  readonly OUTSIDE_SCHEDULE: "outside-schedule";
+  readonly EXPIRED: "expired";
+};
+
+export type AssignmentStates = Readonly<Partial<AssignmentStatusByName> & (
+  | { readonly ACTIVE: "active" }
+  | { readonly FUTURE: "future" }
+  | { readonly OUTSIDE_SCHEDULE: "outside-schedule" }
+  | { readonly EXPIRED: "expired" }
+)>;
+
+export type SupportedAssignmentStatuses<States extends AssignmentStates> = Extract<States[keyof States], AssignmentStatus>;
+
+export type AssignmentStatusSelection<Supported extends AssignmentStatus> =
+  | "all-supported"
+  | readonly [Supported, ...Supported[]];
+
+export interface AccessInspectionOptions<Supported extends AssignmentStatus = AssignmentStatus> {
+  readonly now?: () => number;
+  readonly assignmentStatuses?: AssignmentStatusSelection<Supported>;
+}
+
+export interface AccessInspectionReadContext<Supported extends AssignmentStatus = AssignmentStatus> {
+  readonly instant: number;
+  readonly assignmentStatuses: readonly Supported[];
+}
+
+const ASSIGNMENT_STATUS_BY_NAME: AssignmentStatusByName = Object.freeze({
+  ACTIVE: "active",
+  FUTURE: "future",
+  OUTSIDE_SCHEDULE: "outside-schedule",
+  EXPIRED: "expired",
+});
+
+/** Build a literal-narrow declaration of the assignment states an adapter supports. */
+export function defineStates<const Names extends readonly [AssignmentStatusName, ...AssignmentStatusName[]]>(
+  ...names: Names
+): Readonly<{ [Name in Names[number]]: AssignmentStatusByName[Name] }> {
+  if (names.length === 0) throw new TypeError("At least one assignment state is required");
+  const result: Partial<Record<AssignmentStatusName, AssignmentStatus>> = {};
+  for (const name of names as readonly unknown[]) {
+    if (typeof name !== "string" || !Object.hasOwn(ASSIGNMENT_STATUS_BY_NAME, name) || Object.hasOwn(result, name)) {
+      throw new TypeError("Assignment states must be distinct known state names");
+    }
+    const key = name as AssignmentStatusName;
+    result[key] = ASSIGNMENT_STATUS_BY_NAME[key];
+  }
+  return Object.freeze(result) as Readonly<{ [Name in Names[number]]: AssignmentStatusByName[Name] }>;
+}
 
 export type InspectionScope =
   | { readonly kind: "global" }
@@ -37,12 +95,14 @@ export interface InspectionDirectEntry<Action extends string = string> extends I
   readonly effect: "grant" | "deny";
 }
 
-export interface InspectionRoleAssignmentReport<Action extends string = string> extends InspectionRoleAssignment {
+export interface InspectionRoleAssignmentReport<Action extends string = string, Status extends AssignmentStatus = AssignmentStatus> extends InspectionRoleAssignment {
+  readonly assignmentStatus: Status;
+  readonly scheduleWindow: ScheduleWindow;
   readonly actions: readonly InspectionAction<Action>[];
 }
 
-export interface AccessInspectionReport<Action extends string = string> {
-  readonly roleAssignments: readonly InspectionRoleAssignmentReport<Action>[];
+export interface AccessInspectionReport<Action extends string = string, Status extends AssignmentStatus = AssignmentStatus> {
+  readonly roleAssignments: readonly InspectionRoleAssignmentReport<Action, Status>[];
   readonly directAllows: readonly InspectionDirectEntry<Action>[];
   readonly directDenies: readonly InspectionDirectEntry<Action>[];
 }
@@ -61,26 +121,35 @@ export type AccessInspectionReadResult<Action extends string> =
       readonly roleDefinitions?: readonly InspectionRoleDefinition<Action>[];
     };
 
-export interface AccessInspectionAdapter<Action extends string, OrganizationField extends string> {
+export interface AccessInspectionAdapter<Action extends string, OrganizationField extends string, States extends AssignmentStates> {
   readonly organizationField: OrganizationField;
   readonly actionCatalog: readonly Action[];
   readonly roleDefinitions: RoleDefinitionAuthority<Action>;
+  readonly states: States;
   /**
    * Return `unavailable` for expected store/read failures. Unexpected exceptions
    * (including adapter implementation bugs) reject and propagate to the caller.
+   * Return a complete view for every requested status, or `unsupported` when the
+   * host cannot guarantee completeness. A superset is allowed; core validates,
+   * classifies and filters every returned assignment. It cannot infer rows the
+   * host omitted, so absence is never evidence of completeness.
+   *
    * The input snapshot and generated report share a 10,000-item limit per array
    * and limits of 100,000 nodes, 100,000 entries, 1,000,000 text units and 40 traversal levels.
    * Restriction values must also be finite JSON-like data; accessors, symbols, custom
    * prototypes, cycles and values exceeding their 32-level, 10,000-node, 10,000-entry
    * or 100,000-text-unit budget are contract faults.
    */
-  read(query: { readonly principalId: string } & Record<OrganizationField, string>): Promise<AccessInspectionReadResult<Action>>;
+  read(
+    query: { readonly principalId: string } & Record<OrganizationField, string>,
+    context: AccessInspectionReadContext<SupportedAssignmentStatuses<States>>,
+  ): Promise<AccessInspectionReadResult<Action>>;
 }
 
-export type AccessInspectionResult<Action extends string> =
+export type AccessInspectionResult<Action extends string, Status extends AssignmentStatus = AssignmentStatus> =
   | { readonly status: "unsupported" }
   | { readonly status: "unavailable" }
-  | { readonly status: "ok"; readonly report: AccessInspectionReport<Action> };
+  | { readonly status: "ok"; readonly report: AccessInspectionReport<Action, Status> };
 
 function contractFault(message: string): never {
   throw new Error(`Access inspection contract violation: ${message}`);
@@ -354,6 +423,95 @@ function validateAssignment(value: unknown): value is InspectionRoleAssignment {
     (assignment.restrictions === undefined || copiedRestrictions(assignment.restrictions) !== undefined);
 }
 
+const INVALID_DATA_PROPERTY = Symbol("invalid data property");
+
+function ownEnumerableDataProperty(value: unknown, key: string): unknown | typeof INVALID_DATA_PROPERTY {
+  if (value === null || (typeof value !== "object" && typeof value !== "function")) return INVALID_DATA_PROPERTY;
+  try {
+    const descriptor = Object.getOwnPropertyDescriptor(value, key);
+    return descriptor && descriptor.enumerable && "value" in descriptor ? descriptor.value : INVALID_DATA_PROPERTY;
+  } catch {
+    return INVALID_DATA_PROPERTY;
+  }
+}
+
+function isAssignmentStatus(value: unknown): value is AssignmentStatus {
+  return value === "active" || value === "future" || value === "outside-schedule" || value === "expired";
+}
+
+function snapshotAssignmentStates(value: unknown): readonly AssignmentStatus[] {
+  const record = dataRecord(value, ["ACTIVE", "FUTURE", "OUTSIDE_SCHEDULE", "EXPIRED"]);
+  if (!record || Object.keys(record).length === 0) contractFault("adapter must declare a nonempty valid states object");
+  const result: AssignmentStatus[] = [];
+  for (const name of Object.keys(record)) {
+    if (!Object.hasOwn(ASSIGNMENT_STATUS_BY_NAME, name) || record[name] !== ASSIGNMENT_STATUS_BY_NAME[name as AssignmentStatusName]) {
+      contractFault("adapter states must use the canonical values for known state names");
+    }
+    const status = record[name] as AssignmentStatus;
+    if (result.includes(status)) contractFault("adapter states must declare distinct primary statuses");
+    result.push(status);
+  }
+  return Object.freeze(result);
+}
+
+function normalizeAssignmentSelection(
+  supported: readonly AssignmentStatus[],
+  selection: unknown,
+): { readonly supported: boolean; readonly statuses: readonly AssignmentStatus[] } {
+  let requested: AssignmentStatus[];
+  if (selection === undefined) {
+    requested = ["active"];
+  } else if (selection === "all-supported") {
+    requested = [...supported];
+  } else {
+    const values = dataArray(selection);
+    if (!values || values.length === 0) contractFault("assignmentStatuses must be a nonempty array or all-supported");
+    requested = [];
+    for (const value of values) {
+      if (!isAssignmentStatus(value)) contractFault("assignmentStatuses contains an invalid status");
+      if (requested.includes(value)) contractFault("assignmentStatuses must not contain duplicate statuses");
+      requested.push(value);
+    }
+  }
+  if (requested.some((status) => !supported.includes(status))) {
+    return Object.freeze({ supported: false, statuses: Object.freeze([]) });
+  }
+  const selected = supported.filter((status) => requested.includes(status));
+  return Object.freeze({ supported: true, statuses: Object.freeze(selected) });
+}
+
+function inspectionClock(configuredClock: unknown): () => number {
+  if (configuredClock !== undefined && typeof configuredClock !== "function") {
+    contractFault("inspection clock must be a function");
+  }
+  return configuredClock === undefined ? Date.now : configuredClock as () => number;
+}
+
+function captureInspectionInstant(clock: () => number): number {
+  const instant: unknown = clock();
+  if (!Number.isSafeInteger(instant) || !Number.isFinite(new Date(instant as number).getTime())) {
+    contractFault("inspection clock must return a safe integer epoch timestamp within the Date range");
+  }
+  return instant as number;
+}
+
+function classifyAssignment(
+  assignment: InspectionRoleAssignment,
+  instant: number,
+): { readonly assignmentStatus: AssignmentStatus; readonly scheduleWindow: ScheduleWindow } {
+  const schedules = normalizeSchedules(
+    assignment.schedule === undefined ? undefined : [assignment.schedule],
+    contractFault,
+  );
+  const scheduleWindow: ScheduleWindow = scheduleMatches(schedules, instant, contractFault) ? "open" : "closed";
+  const assignmentStatus = assignment.startsAt !== undefined && instant < timestampValue(assignment.startsAt)
+    ? "future"
+    : assignment.expiresAt !== undefined && instant >= timestampValue(assignment.expiresAt)
+      ? "expired"
+      : scheduleWindow === "closed" ? "outside-schedule" : "active";
+  return { assignmentStatus, scheduleWindow };
+}
+
 function accountReportEnvelope(budget: CopyBudget): void {
   const keys = ["status", "report", "roleAssignments", "directAllows", "directDenies"];
   const text = keys.reduce((total, key) => total + key.length, 0);
@@ -370,12 +528,13 @@ function accountReportArrayItem(budget: CopyBudget, label: string): void {
   budget.entries += 1;
 }
 
-function copyInspectionAssignment<Action extends string>(
+function copyInspectionAssignment<Action extends string, Status extends AssignmentStatus>(
   assignment: InspectionRoleAssignment,
+  status: { readonly assignmentStatus: Status; readonly scheduleWindow: ScheduleWindow },
   actions: readonly InspectionAction<Action>[],
   budget: CopyBudget,
-): InspectionRoleAssignmentReport<Action> {
-  return copyInspectionData<InspectionRoleAssignmentReport<Action>>({ ...assignment, actions }, budget, "assignment report");
+): InspectionRoleAssignmentReport<Action, Status> {
+  return copyInspectionData<InspectionRoleAssignmentReport<Action, Status>>({ ...assignment, ...status, actions }, budget, "assignment report");
 }
 
 function copyInspectionEntry<Action extends string>(entry: InspectionDirectEntry<Action>, budget: CopyBudget): InspectionDirectEntry<Action> {
@@ -389,16 +548,40 @@ function validateEntry<Action extends string>(value: unknown): value is Inspecti
 }
 
 /** Read one principal's access records for one required organization. */
-export async function inspectAccess<Action extends string, OrganizationField extends string>(
-  adapter: AccessInspectionAdapter<Action, OrganizationField>,
+export async function inspectAccess<
+  Action extends string,
+  OrganizationField extends string,
+  States extends AssignmentStates,
+>(
+  adapter: AccessInspectionAdapter<Action, OrganizationField, States>,
   query: { readonly principalId: string } & Record<OrganizationField, string>,
-): Promise<AccessInspectionResult<Action>> {
-  if (!adapter || typeof adapter.read !== "function" || typeof adapter.organizationField !== "string" || adapter.organizationField === "principalId" ||
-    !query || typeof query.principalId !== "string" || query.principalId.length === 0 ||
-    typeof query[adapter.organizationField] !== "string" || query[adapter.organizationField].length === 0) {
-    contractFault("adapter organization field must differ from principalId, and required principal/organization query values must be valid");
+  options?: AccessInspectionOptions<SupportedAssignmentStatuses<States>>,
+): Promise<AccessInspectionResult<Action, SupportedAssignmentStatuses<States>>> {
+  if (!adapter || typeof adapter !== "object") contractFault("adapter must be a valid inspection object");
+  const statesInput = ownEnumerableDataProperty(adapter, "states");
+  if (statesInput === INVALID_DATA_PROPERTY) contractFault("adapter must declare states as an own enumerable data property");
+  const supportedStates = snapshotAssignmentStates(statesInput);
+  const organizationField = adapter.organizationField;
+  if (typeof adapter.read !== "function" || typeof organizationField !== "string" || organizationField === "principalId") {
+    contractFault("adapter organization field must differ from principalId and read must be a function");
   }
-
+  const queryRecord = dataRecord(query, ["principalId", organizationField]);
+  if (!queryRecord || typeof queryRecord.principalId !== "string" || queryRecord.principalId.length === 0 ||
+    typeof queryRecord[organizationField] !== "string" || queryRecord[organizationField].length === 0) {
+    contractFault("required principal and organization query values must be valid data properties");
+  }
+  const optionRecord = options === undefined ? undefined : dataRecord(options, ["now", "assignmentStatuses"]);
+  if (options !== undefined && optionRecord === undefined) {
+    contractFault("inspection options must be a plain data object containing only now and assignmentStatuses");
+  }
+  const clock = inspectionClock(optionRecord?.now);
+  const selection = normalizeAssignmentSelection(supportedStates, optionRecord?.assignmentStatuses);
+  if (!selection.supported) return Object.freeze({ status: "unsupported" });
+  const inspectionInstant = captureInspectionInstant(clock);
+  const readContext: AccessInspectionReadContext<SupportedAssignmentStatuses<States>> = Object.freeze({
+    instant: inspectionInstant,
+    assignmentStatuses: selection.statuses as readonly SupportedAssignmentStatuses<States>[],
+  });
   const inspectionBudget = createCopyBudget({
     nodes: MAX_INSPECTION_NODES,
     entries: MAX_INSPECTION_ENTRIES,
@@ -421,12 +604,11 @@ export async function inspectAccess<Action extends string, OrganizationField ext
     contractFault("adapter role authority or action catalog is invalid");
   }
 
-  const principalId = query.principalId;
-  const organizationField = adapter.organizationField;
-  const organizationId = query[organizationField];
+  const principalId = queryRecord.principalId as string;
+  const organizationId = queryRecord[organizationField] as string;
   const readAdapter = adapter.read;
   const readQuery = Object.freeze({ principalId, [organizationField]: organizationId }) as { readonly principalId: string } & Record<OrganizationField, string>;
-  const result: unknown = await readAdapter.call(adapter, readQuery);
+  const result: unknown = await readAdapter.call(adapter, readQuery, readContext);
   const read = dataRecord(result, ["status", "assignments", "directEntries", "roleDefinitions"]);
   if (!read || (read.status !== "ok" && read.status !== "unsupported" && read.status !== "unavailable")) {
     contractFault("adapter returned an invalid result status or data properties");
@@ -468,7 +650,7 @@ export async function inspectAccess<Action extends string, OrganizationField ext
   }
 
   accountReportEnvelope(inspectionBudget);
-  const assignments: InspectionRoleAssignmentReport<Action>[] = [];
+  const assignments: InspectionRoleAssignmentReport<Action, SupportedAssignmentStatuses<States>>[] = [];
   const seenAssignmentIds = new Set<string>();
   for (const assignment of assignmentRows) {
     if (assignment.principalId !== principalId) contractFault("adapter returned an assignment for another principal");
@@ -477,9 +659,15 @@ export async function inspectAccess<Action extends string, OrganizationField ext
     seenAssignmentIds.add(assignment.id);
     const role = definitionByName.get(assignment.roleName);
     if (!role) contractFault(`missing role definition for ${assignment.roleName}`);
+    const classification = classifyAssignment(assignment, inspectionInstant);
+    if (!selection.statuses.includes(classification.assignmentStatus)) continue;
     const actions = role.applicableActions;
     accountReportArrayItem(inspectionBudget, "role assignments");
-    assignments.push(copyInspectionAssignment(assignment, actions, inspectionBudget));
+    const selectedClassification = {
+      ...classification,
+      assignmentStatus: classification.assignmentStatus as SupportedAssignmentStatuses<States>,
+    };
+    assignments.push(copyInspectionAssignment(assignment, selectedClassification, actions, inspectionBudget));
   }
 
   const directAllows: InspectionDirectEntry<Action>[] = [];

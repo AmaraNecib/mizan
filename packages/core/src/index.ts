@@ -19,9 +19,12 @@ export {
   isAllowed,
   toPublic,
 } from "./direct-evaluation.js";
-export { inspectAccess } from "./access-inspection.js";
+export { defineStates, inspectAccess } from "./access-inspection.js";
+export type { AssignmentStatus, AssignmentStatusName, ScheduleWindow } from "./access-inspection.js";
 export type {
   AccessInspectionAdapter,
+  AccessInspectionOptions,
+  AccessInspectionReadContext,
   AccessInspectionReadResult,
   AccessInspectionReport,
   AccessInspectionResult,
@@ -31,6 +34,9 @@ export type {
   InspectionRoleAssignmentReport,
   InspectionRoleDefinition,
   InspectionScope,
+  AssignmentStates,
+  AssignmentStatusSelection,
+  SupportedAssignmentStatuses,
   RoleDefinitionAuthority,
 } from "./access-inspection.js";
 export type { ActivitySchedule } from "./recurring-time.js";
