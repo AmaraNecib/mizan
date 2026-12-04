@@ -1,0 +1,180 @@
+name: Cancellation-only diagnostic 90
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  core_memory:
+    name: Core and memory readiness stub
+    runs-on: ubuntu-latest
+    steps:
+      - name: Report readiness
+        run: echo "core_memory readiness succeeded"
+
+  compose:
+    name: Compose readiness stub
+    runs-on: ubuntu-latest
+    steps:
+      - name: Report readiness
+        run: echo "compose readiness succeeded"
+
+  packaging:
+    name: Packaging readiness stub
+    runs-on: ubuntu-latest
+    steps:
+      - name: Report readiness
+        run: echo "packaging readiness succeeded"
+
+  gallery:
+    name: Cancellation target (scenario cancelled)
+    needs: [core_memory, compose, packaging]
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    concurrency:
+      group: diagnostic-90-cancel-${{ github.ref }}-cancelled
+      cancel-in-progress: false
+    steps:
+      - name: Hold for authenticated readiness check
+        run: sleep 180
+
+  readiness:
+    name: Authenticated cancellation readiness
+    needs: [core_memory, compose, packaging]
+    if: ${{ github.repository == 'AmaraNecib/mizan' && github.ref == 'refs/heads/diagnostic/90-cancel-auth-a72a911-20261204-1215' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - name: Validate this run has one live target
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_REPOSITORY: AmaraNecib/mizan
+          EXPECTED_REF: refs/heads/diagnostic/90-cancel-auth-a72a911-20261204-1215
+          EXPECTED_SCENARIO: cancelled
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          EXPECTED_HEAD_SHA: ${{ github.sha }}
+          TARGET_JOB_NAME: cancellation_diagnostic / Cancellation target (scenario cancelled)
+        run: |
+          node --input-type=module <<'NODE'
+          const fail = (message) => { throw new Error(`INCONCLUSIVE: ${message}`); };
+          const expected = {
+            repository: process.env.EXPECTED_REPOSITORY,
+            ref: process.env.EXPECTED_REF,
+            scenario: 'cancelled',
+            runId: process.env.RUN_ID,
+            attempt: process.env.RUN_ATTEMPT,
+            headSha: process.env.EXPECTED_HEAD_SHA,
+            targetName: process.env.TARGET_JOB_NAME,
+          };
+          if (process.env.GITHUB_REPOSITORY !== expected.repository
+            || process.env.GITHUB_REF !== expected.ref
+            || process.env.GITHUB_RUN_ID !== expected.runId
+            || process.env.GITHUB_RUN_ATTEMPT !== expected.attempt
+            || process.env.GITHUB_SHA !== expected.headSha) fail('workflow identity mismatch');
+          if (!/^[0-9]+$/.test(expected.runId) || !/^[0-9]+$/.test(expected.attempt)
+            || !/^[0-9a-f]{40}$/.test(expected.headSha)) fail('invalid run identity format');
+
+          const endpoint = `https://api.github.com/repos/${expected.repository}/actions/runs/${expected.runId}/attempts/${expected.attempt}/jobs?per_page=100&page=1`;
+          let target;
+          for (let read = 0; read < 10; read += 1) {
+            let response;
+            try {
+              response = await fetch(endpoint, {
+                method: 'GET',
+                headers: {
+                  accept: 'application/vnd.github+json',
+                  authorization: `Bearer ${process.env.GH_TOKEN}`,
+                  'x-github-api-version': '2022-11-28',
+                },
+                redirect: 'error',
+                signal: AbortSignal.timeout(5000),
+              });
+            } catch {
+              fail('jobs metadata request failed or timed out');
+            }
+            const rateRemaining = response.headers.get('x-ratelimit-remaining') ?? 'unknown';
+            const rateReset = response.headers.get('x-ratelimit-reset') ?? 'unknown';
+            console.log(`safe_rate_limit remaining=${rateRemaining} reset=${rateReset}`);
+            if (!response.ok) fail(`jobs metadata HTTP ${response.status}; rate_limit_remaining=${rateRemaining}`);
+            const pagination = response.headers.get('link') ?? '';
+            if (pagination.includes('rel="next"') || pagination.includes('rel="last"')) fail('jobs metadata pagination is ambiguous');
+            if (!response.body) fail('jobs metadata response body is missing');
+
+            const reader = response.body.getReader();
+            const chunks = [];
+            let size = 0;
+            try {
+              while (true) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                size += value.byteLength;
+                if (size > 1048576) fail('jobs metadata exceeded the 1 MiB response bound');
+                chunks.push(value);
+              }
+            } catch (error) {
+              try { await reader.cancel(); } catch {}
+              fail(error instanceof Error && error.message.startsWith('INCONCLUSIVE:') ? error.message : 'jobs metadata read failed');
+            }
+            let payload;
+            try {
+              payload = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+            } catch {
+              fail('jobs metadata was not valid JSON');
+            }
+            if (!payload || !Array.isArray(payload.jobs) || !Number.isInteger(payload.total_count)
+              || payload.total_count !== payload.jobs.length || payload.jobs.length >= 100) fail('jobs metadata pagination or shape is ambiguous');
+
+            const targets = payload.jobs.filter((job) => job?.name === expected.targetName);
+            if (targets.length > 1) fail('duplicate target jobs found');
+            if (targets.length === 1) {
+              target = targets[0];
+              if (target.run_id !== Number(expected.runId)
+                || target.run_attempt !== Number(expected.attempt)
+                || target.head_sha !== expected.headSha
+                || target.head_branch !== expected.ref.slice('refs/heads/'.length)
+                || target.run_url !== endpoint.split('/attempts/')[0]
+                || !Number.isSafeInteger(target.id) || target.id <= 0
+                || target.name !== expected.targetName) fail('target job identity mismatch');
+              if (target.status === 'in_progress' && target.conclusion === null) break;
+              if (target.status !== 'queued') fail('target job is no longer queued or in progress');
+            }
+            if (read < 9) await new Promise((resolve) => setTimeout(resolve, 2000));
+          }
+          if (!target || target.status !== 'in_progress') fail('target did not reach in_progress within ten bounded reads');
+          console.log(`validated_target repository=${expected.repository} ref=${expected.ref} scenario=${expected.scenario} run_id=${expected.runId} attempt=${expected.attempt} head_sha=${expected.headSha} job_id=${target.id} job_name=${target.name} status=${target.status}`);
+          NODE
+
+  cancellation_driver:
+    name: Cancellation driver (scenario cancelled)
+    needs: [readiness]
+    if: ${{ needs.readiness.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    concurrency:
+      group: diagnostic-90-cancel-${{ github.ref }}-cancelled
+      cancel-in-progress: true
+    steps:
+      - name: Acquire the target concurrency group
+        run: echo "Cancellation driver entered the validated target concurrency group"
+
+  verify:
+    name: Verify (typecheck + test + build)
+    needs: [core_memory, compose, gallery, packaging]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Require every verification job to succeed
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: node scripts/ci/verify-aggregate.mjs
