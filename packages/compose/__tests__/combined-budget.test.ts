@@ -75,15 +75,29 @@ for (const { name, snapshot } of cases) {
   });
 }
 
-it("keeps every fact at the combined limit, including a final denial", async () => {
-  const first = contributor("first", { facts: Array.from({ length: 5_000 }, () => grant), knownActions: [] });
-  const second = contributor("second", { facts: [...Array.from({ length: 4_999 }, () => grant), denial], knownActions: [] });
-  const plan = all({ first: all({ first }), second });
+function exactLimitSetup(): { plan: EvidencePlan<unknown>; firstFacts: readonly typeof grant[]; secondFacts: readonly (typeof grant | typeof denial)[] } {
+  const firstFacts = Array.from({ length: 5_000 }, () => grant);
+  const secondFacts = [...Array.from({ length: 4_999 }, () => grant), denial];
+  const first = contributor("first", { facts: firstFacts, knownActions: [] });
+  const second = contributor("second", { facts: secondFacts, knownActions: [] });
+  return { plan: all({ first: all({ first }), second }), firstFacts, secondFacts };
+}
+
+it("resolves every fact at the combined limit, including a final denial", async () => {
+  const { plan } = exactLimitSetup();
   const result = await plan.resolve(query);
   expect(result.status).toBe("complete");
   if (result.status !== "complete") throw new Error("Expected complete evidence");
   expect(result.selected.map(receipt => receipt.evidence.snapshot.facts.length)).toEqual([5_000, 5_000]);
   expect(result.selected[1]!.evidence.snapshot.facts[4_999]).toEqual(denial);
+});
+
+it("authorizer denies when the final fact at the combined limit is a denial", async () => {
+  const { plan, firstFacts, secondFacts } = exactLimitSetup();
+  expect(firstFacts.length).toBe(5_000);
+  expect(secondFacts.length).toBe(5_000);
+  expect(secondFacts[4_999]).toEqual(denial);
+  expect(firstFacts.length + secondFacts.length).toBe(10_000);
   const handle = createAuthorizer({
     bindContext: () => binding, policy: { riskLevels: ["low"] }, clock: () => 100,
     actions: { read: { source: plan, recognitionRequirements: [] } },
