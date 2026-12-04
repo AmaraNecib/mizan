@@ -1,0 +1,134 @@
+name: Diagnostic 87 aggregate controls
+
+on:
+  workflow_call:
+    inputs:
+      scenario:
+        description: Diagnostic control case
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  core_memory:
+    name: Diagnostic core and memory success
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    steps:
+      - name: Complete successfully
+        run: echo 'diagnostic core_memory success'
+
+  compose:
+    name: Diagnostic compose success
+    if: ${{ inputs.scenario != 'skipped' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    steps:
+      - name: Complete successfully
+        run: echo 'diagnostic compose success'
+
+  gallery:
+    name: ${{ format('Diagnostic {0} gallery target', inputs.scenario) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    concurrency:
+      group: diagnostic-87-${{ github.ref }}-${{ inputs.scenario }}
+      cancel-in-progress: false
+    steps:
+      - name: Complete successfully in the skipped control
+        if: ${{ inputs.scenario == 'skipped' }}
+        run: echo 'diagnostic gallery success'
+      - name: Hold cancellation target
+        if: ${{ inputs.scenario == 'cancelled' }}
+        run: sleep 180
+
+  packaging:
+    name: Diagnostic packaging success
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    steps:
+      - name: Complete successfully
+        run: echo 'diagnostic packaging success'
+
+  readiness:
+    name: Diagnostic cancellation target readiness
+    if: ${{ inputs.scenario == 'cancelled' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Wait for the diagnostic gallery job to run
+        env:
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          GITHUB_RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          node --input-type=module -e '
+          const repo = process.env.GITHUB_REPOSITORY;
+          const runId = process.env.GITHUB_RUN_ID;
+          const attempt = process.env.GITHUB_RUN_ATTEMPT;
+          const endpoint = `https://api.github.com/repos/${repo}/actions/runs/${runId}/attempts/${attempt}/jobs?per_page=100`;
+          const headers = { "User-Agent": "mizan-diagnostic-87-readiness", "Accept": "application/vnd.github+json" };
+          const inconclusive = (reason) => {
+            console.error(`INCONCLUSIVE: ${reason}`);
+            process.exit(1);
+          };
+          for (let read = 1; read <= 12; read += 1) {
+            let response;
+            try {
+              response = await fetch(endpoint, { headers, signal: AbortSignal.timeout(10000) });
+            } catch (error) {
+              inconclusive(`jobs metadata request failed: ${error.message}`);
+            }
+            const remaining = response.headers.get("x-ratelimit-remaining");
+            if (!response.ok) inconclusive(`jobs metadata returned HTTP ${response.status}; rate_limit_remaining=${remaining}`);
+            let payload;
+            try {
+              payload = await response.json();
+            } catch {
+              inconclusive(`jobs metadata was not JSON; rate_limit_remaining=${remaining}`);
+            }
+            const matches = payload.jobs?.filter((job) => job.name.endsWith("Diagnostic cancelled gallery target")) ?? [];
+            if (matches.length > 1) inconclusive(`found ${matches.length} matching jobs; rate_limit_remaining=${remaining}`);
+            if (matches.length === 1) {
+              const job = matches[0];
+              if (job.status === "in_progress") {
+                console.log(JSON.stringify({ job_id: job.id, state: job.status, rate_limit_remaining: remaining }));
+                process.exit(0);
+              }
+              if (job.status === "completed") inconclusive(`target completed before cancellation; job_id=${job.id}; conclusion=${job.conclusion}; rate_limit_remaining=${remaining}`);
+            }
+            if (read < 12) await new Promise((resolve) => setTimeout(resolve, 3000));
+          }
+          inconclusive("target did not reach in_progress within 12 reads; no cancellation driver should run");
+          '
+
+  cancellation_driver:
+    name: Diagnostic cancellation driver
+    needs: readiness
+    if: ${{ inputs.scenario == 'cancelled' && needs.readiness.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    concurrency:
+      group: diagnostic-87-${{ github.ref }}-${{ inputs.scenario }}
+      cancel-in-progress: true
+    steps:
+      - name: Acquire the diagnostic gallery concurrency group
+        run: echo 'diagnostic cancellation driver acquired the namespaced group'
+
+  verify:
+    name: Verify (typecheck + test + build)
+    needs: [core_memory, compose, gallery, packaging]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Require every verification job to succeed
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: node scripts/ci/verify-aggregate.mjs
