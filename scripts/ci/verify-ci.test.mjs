@@ -155,6 +155,31 @@ test("inventory rejects skipped aggregate validation steps", async () => {
   await assert.rejects(() => verifyInventory({ root, workflow: skipped }));
 });
 
+test("inventory retains push, pull-request, and dispatch trigger coverage", async () => {
+  for (const [before, after] of [
+    ["  push:\n    branches: [main, develop]", "  push:\n    branches: [main]"],
+    ["  pull_request:\n    branches: [main, develop]", "  pull_request:\n    branches: [main]"],
+    ["  workflow_dispatch:", "  schedule:"],
+  ]) {
+    const changed = workflow.replace(before, after);
+    assert.notEqual(changed, workflow, `Mutation must change ${before}`);
+    await assert.rejects(() => verifyInventory({ root, workflow: changed }), before);
+  }
+});
+
+test("inventory retains the exact required Verify aggregate contract", async () => {
+  for (const [before, after] of [
+    ["    needs: [core_memory, compose, gallery, packaging]", "    needs: [core_memory, compose, packaging]"],
+    ["    if: ${{ always() }}", "    if: ${{ success() }}"],
+    ["    name: Verify (typecheck + test + build)", "    name: Optional verification"],
+    ["          NEEDS_JSON: ${{ toJSON(needs) }}", "          NEEDS_JSON: '{}'"],
+  ]) {
+    const changed = workflow.replace(before, after);
+    assert.notEqual(changed, workflow, `Mutation must change ${before}`);
+    await assert.rejects(() => verifyInventory({ root, workflow: changed }), before);
+  }
+});
+
 test("inventory rejects a future test-bearing workspace until CI assigns it", async () => {
   const temporaryRoot = await mkdtemp(join(tmpdir(), "mizan-ci-inventory-"));
   try {
