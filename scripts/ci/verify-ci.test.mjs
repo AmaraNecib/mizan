@@ -147,6 +147,14 @@ test("inventory rejects shell overrides that can suppress an earlier command fai
   await assert.rejects(() => verifyInventory({ root, workflow: customDefault }));
 });
 
+test("inventory rejects skipped aggregate validation steps", async () => {
+  const skipped = workflow.replace(
+    "      - name: Require every verification job to succeed\n",
+    "      - name: Require every verification job to succeed\n        if: false\n",
+  );
+  await assert.rejects(() => verifyInventory({ root, workflow: skipped }));
+});
+
 test("inventory rejects a future test-bearing workspace until CI assigns it", async () => {
   const temporaryRoot = await mkdtemp(join(tmpdir(), "mizan-ci-inventory-"));
   try {

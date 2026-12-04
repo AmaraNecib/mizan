@@ -161,6 +161,11 @@ export async function verifyInventory({ root, workflow }) {
   requireCommands(jobs, "verify", ["node scripts/ci/verify-aggregate.mjs"]);
 
   const aggregate = jobs.get("verify");
+  for (const line of aggregate.split(/\r?\n/)) {
+    if (/^\s*(?:-\s+)?if:/.test(line) && line !== "    if: ${{ always() }}") {
+      throw new Error("Aggregate validation steps cannot be conditional");
+    }
+  }
   for (const declaration of [
     "    needs: [core_memory, compose, gallery, packaging]",
     "    if: ${{ always() }}", "    name: Verify (typecheck + test + build)",
