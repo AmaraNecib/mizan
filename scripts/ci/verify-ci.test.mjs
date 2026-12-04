@@ -1,0 +1,136 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import test from "node:test";
+import { verifyInventory } from "./verify-inventory.mjs";
+import { evaluateNeeds, requiredJobs } from "./verify-aggregate.mjs";
+
+const root = new URL("../../", import.meta.url);
+const workflow = await readFile(new URL(".github/workflows/ci.yml", root), "utf8");
+const needs = (patch = {}) => JSON.stringify(Object.fromEntries(
+  requiredJobs.map((job) => [job, { result: patch[job] ?? "success" }]),
+));
+
+test("aggregate accepts exactly the successful required jobs", () => {
+  assert.equal(evaluateNeeds(needs()), true);
+  assert.equal(evaluateNeeds(JSON.stringify({
+    ...JSON.parse(needs()), unknown_job: { result: "success" },
+  })), false);
+});
+
+test("aggregate CLI exits zero only for complete success", () => {
+  const script = fileURLToPath(new URL("./verify-aggregate.mjs", import.meta.url));
+  const success = spawnSync(process.execPath, [script], {
+    env: { ...process.env, NEEDS_JSON: needs() },
+  });
+  assert.equal(success.status, 0, success.stderr.toString());
+
+  const failure = spawnSync(process.execPath, [script], {
+    env: { ...process.env, NEEDS_JSON: needs({ gallery: "cancelled" }) },
+  });
+  assert.equal(failure.status, 1, failure.stderr.toString());
+});
+
+test("aggregate rejects non-success, absent, and malformed results", () => {
+  for (const result of ["failure", "cancelled", "skipped", "unknown", ""]) {
+    assert.equal(evaluateNeeds(needs({ compose: result })), false, result);
+  }
+  for (const raw of ["", "{", "[]", "null", "{}", JSON.stringify({
+    ...JSON.parse(needs()), gallery: undefined,
+  })]) {
+    assert.equal(evaluateNeeds(raw), false, raw);
+  }
+});
+
+test("inventory matches every manifest test script to one configured CI job", async () => {
+  await assert.doesNotReject(() => verifyInventory({ root, workflow }));
+});
+
+test("inventory rejects missing, duplicate, unknown, and unassigned test workspaces", async () => {
+  const duplicate = workflow.replace(
+    "bun run --filter='@mizan/compose' test",
+    "bun run --filter='@mizan/core' test",
+  );
+  await assert.rejects(() => verifyInventory({ root, workflow: duplicate }));
+
+  const missing = workflow.replace("bun run --filter='@mizan/memory' test\n", "");
+  await assert.rejects(() => verifyInventory({ root, workflow: missing }));
+
+  const unknown = workflow.replace(
+    "bun run --filter='@mizan/compose' test",
+    "bun run --filter='@mizan/not-a-workspace' test",
+  );
+  await assert.rejects(() => verifyInventory({ root, workflow: unknown }));
+
+  const wrongAssignment = workflow
+    .replace("bun run --filter='@mizan/compose' test", "bun run --filter='@mizan/core' test")
+    .replace("bun run --filter='@mizan/core' test\n", "bun run --filter='@mizan/compose' test\n");
+  await assert.rejects(() => verifyInventory({ root, workflow: wrongAssignment }));
+
+  const unassigned = workflow.replace(
+    "bun run --filter='@mizan/compose' test",
+    "echo no package tests",
+  );
+  await assert.rejects(() => verifyInventory({ root, workflow: unassigned }));
+});
+
+test("inventory rejects conditions that can hide required test jobs", async () => {
+  const conditional = workflow.replace(
+    "    name: Gallery browser tests\n    runs-on:",
+    "    name: Gallery browser tests\n    if: false\n    runs-on:",
+  );
+  await assert.rejects(() => verifyInventory({ root, workflow: conditional }));
+  await assert.rejects(() => verifyInventory({
+    root, workflow: workflow.replace("permissions:", "permissions:\n  contents: read\n  paths: []"),
+  }));
+});
+
+test("inventory rejects commented commands and skippable test steps", async () => {
+  const commented = workflow.replace(
+    "        run: bun run --filter='@mizan/compose' test",
+    "        run: echo omitted\n        # bun run --filter='@mizan/compose' test",
+  );
+  await assert.rejects(() => verifyInventory({ root, workflow: commented }));
+  const skipped = workflow.replace(
+    "      - name: Test compose\n",
+    "      - name: Test compose\n        if: false\n",
+  );
+  await assert.rejects(() => verifyInventory({ root, workflow: skipped }));
+});
+
+test("inventory rejects test assignment to a job outside the required aggregate", async () => {
+  const unrequired = workflow
+    .replace("  compose:\n", "  optional_compose:\n")
+    .concat("\n  compose:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo empty\n");
+  await assert.rejects(() => verifyInventory({ root, workflow: unrequired }));
+});
+
+test("inventory rejects a future test-bearing workspace until CI assigns it", async () => {
+  const temporaryRoot = await mkdtemp(join(tmpdir(), "mizan-ci-inventory-"));
+  try {
+    await mkdir(join(temporaryRoot, "packages", "future"), { recursive: true });
+    await writeFile(join(temporaryRoot, "package.json"), JSON.stringify({
+      workspaces: ["packages/*"],
+    }));
+    await writeFile(join(temporaryRoot, "packages", "future", "package.json"), JSON.stringify({
+      name: "@future/test-bearing", scripts: { test: "node --test" },
+    }));
+    await assert.rejects(() => verifyInventory({ root: temporaryRoot, workflow }));
+  } finally {
+    await rm(temporaryRoot, { recursive: true, force: true });
+  }
+});
+
+test("inventory requires root checks, packed verification, and the complete gallery test script", async () => {
+  for (const command of [
+    "bun run typecheck", "bun run lint", "bun run build",
+    "bun run test:packed-runner", "bun run verify:packed --skip-build",
+    "bun run --filter='@mizan/interactive-decision-demo' test",
+  ]) {
+    const changed = workflow.replace(command, "echo removed");
+    await assert.rejects(() => verifyInventory({ root, workflow: changed }), command);
+  }
+});
