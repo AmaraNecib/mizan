@@ -10,15 +10,14 @@ import { evaluateNeeds, requiredJobs } from "./verify-aggregate.mjs";
 
 const root = new URL("../../", import.meta.url);
 const workflow = await readFile(new URL(".github/workflows/ci.yml", root), "utf8");
+const expectedJobs = ["core_memory", "compose", "gallery", "packaging"];
 const needs = (patch = {}) => JSON.stringify(Object.fromEntries(
-  requiredJobs.map((job) => [job, { result: patch[job] ?? "success" }]),
+  expectedJobs.map((job) => [job, { result: patch[job] ?? "success" }]),
 ));
 
 test("aggregate accepts exactly the successful required jobs", () => {
+  assert.deepEqual(requiredJobs, expectedJobs);
   assert.equal(evaluateNeeds(needs()), true);
-  assert.equal(evaluateNeeds(JSON.stringify({
-    ...JSON.parse(needs()), unknown_job: { result: "success" },
-  })), false);
 });
 
 test("aggregate CLI exits zero only for complete success", () => {
@@ -34,14 +33,25 @@ test("aggregate CLI exits zero only for complete success", () => {
   assert.equal(failure.status, 1, failure.stderr.toString());
 });
 
-test("aggregate rejects non-success, absent, and malformed results", () => {
-  for (const result of ["failure", "cancelled", "skipped", "unknown", ""]) {
-    assert.equal(evaluateNeeds(needs({ compose: result })), false, result);
+test("aggregate rejects every non-success outcome for each required job", () => {
+  for (const job of expectedJobs) {
+    for (const result of ["failure", "cancelled", "skipped", "unknown", ""]) {
+      assert.equal(evaluateNeeds(needs({ [job]: result })), false, `${job}: ${result}`);
+    }
   }
+});
+
+test("aggregate rejects missing, extra, and malformed needs", () => {
   for (const raw of ["", "{", "[]", "null", "{}", JSON.stringify({
-    ...JSON.parse(needs()), gallery: undefined,
+    ...JSON.parse(needs()), unknown_job: { result: "success" },
   })]) {
     assert.equal(evaluateNeeds(raw), false, raw);
+  }
+  for (const job of expectedJobs) {
+    for (const invalid of [undefined, null, {}, { result: null }]) {
+      const raw = JSON.stringify({ ...JSON.parse(needs()), [job]: invalid });
+      assert.equal(evaluateNeeds(raw), false, `${job}: ${raw}`);
+    }
   }
 });
 
