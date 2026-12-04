@@ -126,6 +126,20 @@ test("inventory rejects self-hosted labels and incomplete per-job setup", async 
   }
 });
 
+test("inventory rejects aggregate runner and checkout credential drift", async () => {
+  const start = workflow.indexOf("  verify:\n");
+  assert.notEqual(start, -1);
+  const body = workflow.slice(start);
+  for (const [before, after] of [
+    ["runs-on: ubuntu-latest", "runs-on: [self-hosted, ubuntu-latest]"],
+    ["persist-credentials: false", "persist-credentials: true"],
+  ]) {
+    const changed = workflow.slice(0, start) + body.replace(before, after);
+    assert.notEqual(changed, workflow, `Mutation must change aggregate ${before}`);
+    await assert.rejects(() => verifyInventory({ root, workflow: changed }), before);
+  }
+});
+
 test("inventory rejects conditional shell blocks that suppress a required command", async () => {
   const conditional = workflow.replace(
     "          bun run --filter='@mizan/core' test",
@@ -183,14 +197,25 @@ test("inventory retains the exact required Verify aggregate contract", async () 
 test("inventory rejects a future test-bearing workspace until CI assigns it", async () => {
   const temporaryRoot = await mkdtemp(join(tmpdir(), "mizan-ci-inventory-"));
   try {
+    await writeFile(join(temporaryRoot, "package.json"), await readFile(new URL("package.json", root)));
+    for (const workspace of [
+      "packages/core", "packages/memory", "packages/compose", "examples/interactive-decision-demo",
+    ]) {
+      await mkdir(join(temporaryRoot, workspace), { recursive: true });
+      await writeFile(
+        join(temporaryRoot, workspace, "package.json"),
+        await readFile(new URL(`${workspace}/package.json`, root)),
+      );
+    }
+    await assert.doesNotReject(() => verifyInventory({ root: temporaryRoot, workflow }));
     await mkdir(join(temporaryRoot, "packages", "future"), { recursive: true });
-    await writeFile(join(temporaryRoot, "package.json"), JSON.stringify({
-      workspaces: ["packages/*"],
-    }));
     await writeFile(join(temporaryRoot, "packages", "future", "package.json"), JSON.stringify({
       name: "@future/test-bearing", scripts: { test: "node --test" },
     }));
-    await assert.rejects(() => verifyInventory({ root: temporaryRoot, workflow }));
+    await assert.rejects(
+      () => verifyInventory({ root: temporaryRoot, workflow }),
+      { message: "Test workspaces are unassigned: @future/test-bearing" },
+    );
   } finally {
     await rm(temporaryRoot, { recursive: true, force: true });
   }
