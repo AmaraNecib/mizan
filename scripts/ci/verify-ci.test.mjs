@@ -10,6 +10,19 @@ import { evaluateNeeds, requiredJobs } from "./verify-aggregate.mjs";
 
 const root = new URL("../../", import.meta.url);
 const workflow = await readFile(new URL(".github/workflows/ci.yml", root), "utf8");
+
+function mutateJob(job, before, after) {
+  const start = workflow.indexOf(`  ${job}:\n`);
+  assert.notEqual(start, -1, `Job must exist: ${job}`);
+  const next = workflow.slice(start + 3).search(/\n  [a-z_]+:\n/);
+  const end = next < 0 ? workflow.length : start + 3 + next;
+  const body = workflow.slice(start, end);
+  assert.equal(body.split(before).length, 2, `One mutation target required in ${job}: ${before}`);
+  const changed = workflow.slice(0, start) + body.replace(before, after) + workflow.slice(end);
+  assert.notEqual(changed, workflow);
+  return changed;
+}
+
 const expectedJobs = ["core_memory", "compose", "gallery", "packaging"];
 const needs = (patch = {}) => JSON.stringify(Object.fromEntries(
   expectedJobs.map((job) => [job, { result: patch[job] ?? "success" }]),
@@ -120,18 +133,18 @@ test("inventory rejects test assignment to a job outside the required aggregate"
 
 test("inventory rejects self-hosted labels and incomplete per-job setup", async () => {
   for (const job of requiredJobs) {
-    const start = workflow.indexOf(`  ${job}:\n`);
-    const next = workflow.slice(start + 3).search(/\n  [a-z_]+:\n/);
-    const end = next < 0 ? workflow.length : start + 3 + next;
-    const body = workflow.slice(start, end);
-    for (const [before, after] of [
-      ["runs-on: ubuntu-latest", "runs-on: [self-hosted, ubuntu-latest]"],
-      ["bun-version: 1.3.14", "bun-version: 1.4.4"],
-      ["persist-credentials: false", "persist-credentials: true"],
-      ["bun install --frozen-lockfile", "echo omitted install"],
+    for (const [before, after, diagnostic] of [
+      ["runs-on: ubuntu-latest", "runs-on: [self-hosted, ubuntu-latest]", `CI job ${job} must use an independent hosted runner`],
+      ["bun-version: 1.3.14", "bun-version: 1.4.4", `CI job ${job} must use the pinned Bun version`],
+      ["persist-credentials: false", "persist-credentials: true", `CI job ${job} must disable persisted checkout credentials`],
+      ["bun install --frozen-lockfile", "bun run lint", `CI job ${job} is missing command: bun install --frozen-lockfile`],
     ]) {
-      const changed = workflow.slice(0, start) + body.replace(before, after) + workflow.slice(end);
-      await assert.rejects(() => verifyInventory({ root, workflow: changed }), `${job}: ${before}`);
+      const changed = mutateJob(job, before, after);
+      await assert.rejects(
+        () => verifyInventory({ root, workflow: changed }),
+        { message: diagnostic },
+        `${job}: ${before}`,
+      );
     }
   }
 });
@@ -231,13 +244,23 @@ test("inventory rejects a future test-bearing workspace until CI assigns it", as
   }
 });
 
-test("inventory requires root checks, packed verification, and the complete gallery test script", async () => {
-  for (const command of [
-    "bun run typecheck", "bun run lint", "bun run build",
-    "bun run test:packed-runner", "bun run verify:packed --skip-build",
-    "bun run --filter='@mizan/interactive-decision-demo' test",
+test("inventory diagnoses each missing required verification command", async () => {
+  for (const [job, command, replacement] of [
+    ["core_memory", "bun run typecheck", "bun run lint"],
+    ["core_memory", "bun run lint", "bun run typecheck"],
+    ["core_memory", "node --test scripts/ci/verify-ci.test.mjs", "bun run lint"],
+    ["gallery", "bun run --filter='@mizan/interactive-decision-demo' test", 'bun run --filter="@mizan/interactive-decision-demo" test'],
+    ["packaging", "bun run build", "bun run lint"],
+    ["packaging", "bun run test:packed-runner", "bun run lint"],
+    ["packaging", "bun run verify:packed --skip-build", "bun run lint"],
+    ["verify", "node scripts/ci/verify-aggregate.mjs", "bun run lint"],
   ]) {
-    const changed = workflow.replace(command, "echo removed");
-    await assert.rejects(() => verifyInventory({ root, workflow: changed }), command);
+    // Both gallery spellings preserve assignment; this targets its canonical command check.
+    const changed = mutateJob(job, command, replacement);
+    await assert.rejects(
+      () => verifyInventory({ root, workflow: changed }),
+      { message: `CI job ${job} is missing command: ${command}` },
+      `${job}: ${command}`,
+    );
   }
 });
