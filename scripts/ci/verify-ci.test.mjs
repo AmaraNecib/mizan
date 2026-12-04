@@ -108,6 +108,32 @@ test("inventory rejects test assignment to a job outside the required aggregate"
   await assert.rejects(() => verifyInventory({ root, workflow: unrequired }));
 });
 
+test("inventory rejects self-hosted labels and incomplete per-job setup", async () => {
+  for (const job of requiredJobs) {
+    const start = workflow.indexOf(`  ${job}:\n`);
+    const next = workflow.slice(start + 3).search(/\n  [a-z_]+:\n/);
+    const end = next < 0 ? workflow.length : start + 3 + next;
+    const body = workflow.slice(start, end);
+    for (const [before, after] of [
+      ["runs-on: ubuntu-latest", "runs-on: [self-hosted, ubuntu-latest]"],
+      ["bun-version: 1.3.14", "bun-version: 1.4.4"],
+      ["persist-credentials: false", "persist-credentials: true"],
+      ["bun install --frozen-lockfile", "echo omitted install"],
+    ]) {
+      const changed = workflow.slice(0, start) + body.replace(before, after) + workflow.slice(end);
+      await assert.rejects(() => verifyInventory({ root, workflow: changed }), `${job}: ${before}`);
+    }
+  }
+});
+
+test("inventory rejects conditional shell blocks that suppress a required command", async () => {
+  const conditional = workflow.replace(
+    "          bun run --filter='@mizan/core' test",
+    "          if false; then\n          bun run --filter='@mizan/core' test\n          fi",
+  );
+  await assert.rejects(() => verifyInventory({ root, workflow: conditional }));
+});
+
 test("inventory rejects a future test-bearing workspace until CI assigns it", async () => {
   const temporaryRoot = await mkdtemp(join(tmpdir(), "mizan-ci-inventory-"));
   try {

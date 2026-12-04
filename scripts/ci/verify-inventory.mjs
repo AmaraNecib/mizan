@@ -41,6 +41,17 @@ function runCommands(jobText) {
       if (command && !command.startsWith("#")) commands.push(command);
     }
   }
+  const literalCommands = new Set([
+    "bun install --frozen-lockfile", "bun run typecheck", "bun run lint",
+    "bun run build", "bun run test:packed-runner", "bun run verify:packed --skip-build",
+    "node --test scripts/ci/verify-ci.test.mjs", "node scripts/ci/verify-aggregate.mjs",
+  ]);
+  for (const command of commands) {
+    if (!literalCommands.has(command)
+      && !/^bun run --filter=['"]?@[a-zA-Z0-9_./-]+['"]? test$/.test(command)) {
+      throw new Error(`CI inventory requires literal standalone commands, not shell control flow: ${command}`);
+    }
+  }
   return commands;
 }
 
@@ -113,8 +124,18 @@ export async function verifyInventory({ root, workflow }) {
 
   for (const jobName of [...requiredJobs, "verify"]) {
     const jobText = jobs.get(jobName);
-    if (!jobText?.includes("runs-on: ubuntu-latest")) {
+    const lines = jobText?.split(/\r?\n/) ?? [];
+    if (!lines.includes("    runs-on: ubuntu-latest")) {
       throw new Error(`CI job ${jobName} must use an independent hosted runner`);
+    }
+    if (!lines.includes("          persist-credentials: false")) {
+      throw new Error(`CI job ${jobName} must disable persisted checkout credentials`);
+    }
+    if (jobName !== "verify") {
+      if (!lines.includes("          bun-version: 1.3.14")) {
+        throw new Error(`CI job ${jobName} must use the pinned Bun version`);
+      }
+      requireCommands(jobs, jobName, ["bun install --frozen-lockfile"]);
     }
     if (jobName !== "verify" && jobText.includes("needs:")) {
       throw new Error(`Prerequisite job ${jobName} must not wait on another verification job`);
@@ -150,10 +171,9 @@ export async function verifyInventory({ root, workflow }) {
       throw new Error(`Aggregate does not depend on ${prerequisite}`);
     }
   }
-  if (!workflow.includes("branches: [main, develop]")
-    || !workflow.includes("bun-version: 1.3.14")
-    || !workflow.includes("persist-credentials: false")
-    || !workflow.includes("bun install --frozen-lockfile")
+  if (!/^  push:\r?\n    branches: \[main, develop\]$/m.test(workflow)
+    || !/^  pull_request:\r?\n    branches: \[main, develop\]$/m.test(workflow)
+    || !/^  workflow_dispatch:\s*$/m.test(workflow)
     || /(?:^|\n)\s*paths(?:-ignore)?:/.test(workflow)
     || /(?:^|\n)\s*continue-on-error:/.test(workflow)) {
     throw new Error("CI triggers, checkout settings, or install configuration changed");
