@@ -1,5 +1,7 @@
 import { expect, it } from "bun:test";
-import { accept, all, AuthorizationFault, createAuthorizer, fallback, type Source } from "@mizan/compose";
+import { all, AuthorizationFault, createAuthorizer, fallback } from "@mizan/compose";
+import type { AuthorizationSnapshot } from "@mizan/core";
+import { structuralEvidencePlan } from "./fixtures/structural-evidence-plan.js";
 
 const binding = { subjectId: "u", partitionKey: "p", scope: {} };
 const grant = { permission: "read", effect: "grant" } as const;
@@ -12,18 +14,14 @@ for (const abort of [false, true]) {
     let conditionCalls = 0;
     let fallbackCalls = 0;
     let guardCalls = 0;
-    const contributor = (name: string, dataAsOf: number): Source<unknown> => ({
-      contribution: name, recognitionDomains: [], resolve: query => {
-        if (abort && name === "second") controller.abort();
-        return {
-          status: "complete", binding: { ...binding, action: query.action }, contribution: name, recognitionDomains: [],
-          snapshot: { facts: Array.from({ length: 5_001 }, () => grant), knownActions: [] },
-          assurance: { consistency: "current", dataAsOf },
-        };
-      },
-    });
     const requirements = { consistency: "current", maxAgeMs: 0 } as const;
-    const oversized = all({ first: accept(contributor("first", 0), requirements), second: accept(contributor("second", 100), requirements) });
+    const contributor = (name: string, dataAsOf: number) => structuralEvidencePlan(
+      name, [], requirements, () => {
+        if (abort && name === "second") controller.abort();
+        return { facts: Array.from({ length: 5_001 }, () => grant), knownActions: [] };
+      }, dataAsOf,
+    );
+    const oversized = all({ first: contributor("first", 0), second: contributor("second", 100) });
     const later = { ...oversized, resolve: () => { fallbackCalls += 1; throw new Error("budget faults must not fall back"); } };
     const request = createAuthorizer({
       bindContext: () => binding, policy: { riskLevels: ["low"] }, clock: () => 100,
@@ -44,19 +42,21 @@ it("retains a newly active final denial at the exact combined fact budget after 
   let now = 100;
   let acquisitions = 0;
   let guardCalls = 0;
-  const contributor = (name: string, finalDenial: boolean): Source<unknown> => ({
-    contribution: name, recognitionDomains: [], resolve: query => {
-      acquisitions += 1;
-      return {
-        status: "complete", binding: { ...binding, action: query.action }, contribution: name, recognitionDomains: [],
-        snapshot: { facts: [...Array.from({ length: finalDenial ? 4_999 : 5_000 }, () => grant),
-          ...(finalDenial ? [{ permission: "*", effect: "deny" as const, startsAt: 101 }] : [])], knownActions: [] },
-        assurance: { consistency: "current", dataAsOf: 100 },
-      };
-    },
-  });
   const requirements = { consistency: "current", maxAgeMs: 1 } as const;
-  const plan = all({ grants: accept(contributor("grants", false), requirements), denials: accept(contributor("denials", true), requirements) });
+  const grantFacts = Array.from({ length: 5_000 }, () => grant);
+  const denial = { permission: "*", effect: "deny" as const, startsAt: 101 };
+  const denialFacts = [...Array.from({ length: 4_999 }, () => grant), denial];
+  expect(grantFacts.length).toBe(5_000);
+  expect(denialFacts.length).toBe(5_000);
+  expect(denialFacts[4_999]).toEqual(denial);
+  expect([...grantFacts, ...denialFacts].length).toBe(10_000);
+  const contributor = (name: string, facts: AuthorizationSnapshot["facts"]) => structuralEvidencePlan(
+    name, [], requirements, () => {
+      acquisitions += 1;
+      return { facts, knownActions: [] };
+    },
+  );
+  const plan = all({ grants: contributor("grants", grantFacts), denials: contributor("denials", denialFacts) });
   const request = createAuthorizer({
     bindContext: () => binding, policy: { riskLevels: ["low"] }, clock: () => now,
     actions: { read: { source: plan, recognitionRequirements: [],
