@@ -134,6 +134,19 @@ test("inventory rejects conditional shell blocks that suppress a required comman
   await assert.rejects(() => verifyInventory({ root, workflow: conditional }));
 });
 
+test("inventory rejects shell overrides that can suppress an earlier command failure", async () => {
+  const customStep = workflow.replace(
+    "      - name: Test core and memory\n",
+    "      - name: Test core and memory\n        shell: bash {0}\n",
+  );
+  await assert.rejects(() => verifyInventory({ root, workflow: customStep }));
+  const customDefault = workflow.replace(
+    "jobs:\n",
+    "defaults:\n  run:\n    shell: bash {0}\n\njobs:\n",
+  );
+  await assert.rejects(() => verifyInventory({ root, workflow: customDefault }));
+});
+
 test("inventory rejects a future test-bearing workspace until CI assigns it", async () => {
   const temporaryRoot = await mkdtemp(join(tmpdir(), "mizan-ci-inventory-"));
   try {

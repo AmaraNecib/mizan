@@ -97,6 +97,10 @@ export async function verifyInventory({ root, workflow }) {
     }
   }
 
+  // Preserve GitHub's default fail-fast shell rather than interpreting overrides.
+  if (/(?:^|\n)\s*shell:/.test(workflow)) {
+    throw new Error("CI inventory does not allow shell overrides; use the default fail-fast shell");
+  }
   const jobs = parseJobs(workflow);
   const assigned = new Map();
   for (const [jobName, jobText] of jobs) {
