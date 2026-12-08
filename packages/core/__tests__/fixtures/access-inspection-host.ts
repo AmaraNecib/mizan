@@ -30,17 +30,27 @@ export async function handleInspectionRequest<
       return { status: 400 as const, body: JSON.stringify({ error: "invalid request" }) };
     }
   }
-  const allOrganizations = hasOwnBroadSelector;
-  if (allOrganizations) {
+  if (hasOwnBroadSelector) {
     if (!input.session.permissions.includes("access:inspect:all")) {
       return { status: 403 as const, body: JSON.stringify({ error: "forbidden" }) };
     }
-  } else if (!input.session.permissions.includes("access:inspect") || !input.session.organizationIds.includes(input.orgId)) {
+    const query = {
+      principalId: input.targetPrincipalId,
+      organizationScope: "all-organizations" as const,
+    } as AccessInspectionQuery<"orgId", SupportsAllOrganizations>;
+    const result = await inspectAccess(input.adapter, query);
+    return { status: 200 as const, body: JSON.stringify(result) };
+  }
+
+  const orgIdDescriptor = Object.getOwnPropertyDescriptor(input, "orgId");
+  if (!orgIdDescriptor || !("value" in orgIdDescriptor) || !orgIdDescriptor.enumerable ||
+    typeof orgIdDescriptor.value !== "string" || orgIdDescriptor.value.length === 0) {
+    return { status: 400 as const, body: JSON.stringify({ error: "invalid request" }) };
+  }
+  const orgId = orgIdDescriptor.value;
+  if (!input.session.permissions.includes("access:inspect") || !input.session.organizationIds.includes(orgId)) {
     return { status: 403 as const, body: JSON.stringify({ error: "forbidden" }) };
   }
-  const query = (allOrganizations
-    ? { principalId: input.targetPrincipalId, organizationScope: "all-organizations" as const }
-    : { principalId: input.targetPrincipalId, orgId: input.orgId }) as AccessInspectionQuery<"orgId", SupportsAllOrganizations>;
-  const result = await inspectAccess(input.adapter, query);
+  const result = await inspectAccess(input.adapter, { principalId: input.targetPrincipalId, orgId });
   return { status: 200 as const, body: JSON.stringify(result) };
 }

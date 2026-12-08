@@ -920,6 +920,52 @@ describe("inspectAccess", () => {
     expect(queries).toEqual([{ principalId: "sara", orgId: "acme" }]);
   });
 
+  it("rejects malformed, inherited, or accessor-backed narrow organization ids before reading", async () => {
+    let reads = 0;
+    let getterCalls = 0;
+    const broadSource: AccessInspectionAdapter<"invoice:approve", "orgId", typeof testAssignmentStates, true> = {
+      supportsAllOrganizations: true,
+      organizationField: "orgId",
+      actionCatalog: ["invoice:approve"],
+      roleDefinitions: { kind: "stored" },
+      states: testAssignmentStates,
+      async read() {
+        reads += 1;
+        return { status: "ok", assignments: [], directEntries: [], roleDefinitions: [] };
+      },
+    };
+    const base = {
+      adapter: broadSource,
+      session: { principalId: "operator", permissions: ["access:inspect"], organizationIds: ["acme"] },
+      targetPrincipalId: "sara",
+    };
+    const accessorRequest = Object.defineProperty({ ...base }, "orgId", {
+      enumerable: true,
+      get() {
+        getterCalls += 1;
+        return "acme";
+      },
+    });
+    const hiddenRequest = Object.defineProperty({ ...base }, "orgId", { value: "acme", enumerable: false });
+    const inheritedRequest = Object.assign(Object.create({ orgId: "acme" }), base);
+    const invalidRequests = [
+      base,
+      { ...base, orgId: "" },
+      { ...base, orgId: 42 },
+      accessorRequest,
+      hiddenRequest,
+      inheritedRequest,
+    ];
+
+    for (const request of invalidRequests) {
+      const result = await handleInspectionRequest(request as never);
+      expect(result.status).toBe(400);
+      expect(result.body).toBe(JSON.stringify({ error: "invalid request" }));
+      expect(reads).toBe(0);
+    }
+    expect(getterCalls).toBe(0);
+  });
+
   it("rejects malformed or accessor-backed own broad selectors before reading", async () => {
     let reads = 0;
     let getterCalls = 0;
