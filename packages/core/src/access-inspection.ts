@@ -121,7 +121,30 @@ export type AccessInspectionReadResult<Action extends string> =
       readonly roleDefinitions?: readonly InspectionRoleDefinition<Action>[];
     };
 
-export interface AccessInspectionAdapter<Action extends string, OrganizationField extends string, States extends AssignmentStates> {
+export type OrganizationInspectionQuery<OrganizationField extends string> =
+  { readonly principalId: string } & Record<OrganizationField, string>;
+
+/** Explicit request to inspect every organization, accepted only by broad-capable adapters. */
+export interface AllOrganizationsInspectionQuery {
+  readonly principalId: string;
+  readonly organizationScope: "all-organizations";
+}
+
+export type AccessInspectionQuery<OrganizationField extends string, SupportsAllOrganizations extends boolean = false> =
+  SupportsAllOrganizations extends true
+    ? OrganizationInspectionQuery<OrganizationField> |
+      (string extends OrganizationField
+        ? AllOrganizationsInspectionQuery
+        : AllOrganizationsInspectionQuery & { readonly [Field in OrganizationField]?: never })
+    : OrganizationInspectionQuery<OrganizationField>;
+
+export type AccessInspectionAdapter<
+  Action extends string,
+  OrganizationField extends string,
+  States extends AssignmentStates,
+  SupportsAllOrganizations extends boolean = false,
+> = {
+  /** Host-defined required field for every narrow organization query. */
   readonly organizationField: OrganizationField;
   readonly actionCatalog: readonly Action[];
   readonly roleDefinitions: RoleDefinitionAuthority<Action>;
@@ -129,10 +152,11 @@ export interface AccessInspectionAdapter<Action extends string, OrganizationFiel
   /**
    * Return `unavailable` for expected store/read failures. Unexpected exceptions
    * (including adapter implementation bugs) reject and propagate to the caller.
-   * Return a complete view for every requested status, or `unsupported` when the
-   * host cannot guarantee completeness. A superset is allowed; core validates,
-   * classifies and filters every returned assignment. It cannot infer rows the
-   * host omitted, so absence is never evidence of completeness.
+   * Return a complete view for the requested organization and statuses, or for
+   * every organization when the explicit broad selector is used. Return
+   * `unsupported` when the host cannot guarantee completeness. A superset is
+   * allowed; core validates, classifies and filters every returned assignment.
+   * It cannot infer rows the host omitted, so absence is never evidence of completeness.
    *
    * The input snapshot and generated report share a 10,000-item limit per array
    * and limits of 100,000 nodes, 100,000 entries, 1,000,000 text units and 40 traversal levels.
@@ -141,15 +165,20 @@ export interface AccessInspectionAdapter<Action extends string, OrganizationFiel
    * or 100,000-text-unit budget are contract faults.
    */
   read(
-    query: { readonly principalId: string } & Record<OrganizationField, string>,
+    query: AccessInspectionQuery<OrganizationField, SupportsAllOrganizations>,
     context: AccessInspectionReadContext<SupportedAssignmentStatuses<States>>,
   ): Promise<AccessInspectionReadResult<Action>>;
-}
+} & (SupportsAllOrganizations extends true
+  ? { /** Declare true only when this adapter can return every organization's complete view. */ readonly supportsAllOrganizations: true }
+  : { readonly supportsAllOrganizations?: false });
 
 export type AccessInspectionResult<Action extends string, Status extends AssignmentStatus = AssignmentStatus> =
   | { readonly status: "unsupported" }
   | { readonly status: "unavailable" }
   | { readonly status: "ok"; readonly report: AccessInspectionReport<Action, Status> };
+
+type AnyAccessInspectionAdapter = AccessInspectionAdapter<string, string, AssignmentStates, boolean>;
+type AdapterBroadCapability<Adapter> = Adapter extends AccessInspectionAdapter<infer _Action, infer _Field, infer _States, infer Broad> ? Broad : false;
 
 function contractFault(message: string): never {
   throw new Error(`Access inspection contract violation: ${message}`);
@@ -253,8 +282,8 @@ function validScope(scope: unknown): scope is InspectionScope {
   return value.kind === "organization" && typeof value.id === "string" && value.id.length > 0;
 }
 
-function applicable(scope: InspectionScope, organizationId: string): boolean {
-  return scope.kind === "global" || scope.id === organizationId;
+function applicable(scope: InspectionScope, organizationId: string | undefined): boolean {
+  return organizationId === undefined || scope.kind === "global" || scope.id === organizationId;
 }
 
 function validCalendarDate(value: unknown): value is string {
@@ -547,14 +576,20 @@ function validateEntry<Action extends string>(value: unknown): value is Inspecti
     typeof entry.principalId === "string" && (entry.effect === "grant" || entry.effect === "deny") && validScope(entry.scope);
 }
 
-/** Read one principal's access records for one required organization. */
+/** Read one principal's access records for a required organization or an explicitly supported all-organizations view. */
+export function inspectAccess<const Adapter extends AnyAccessInspectionAdapter>(
+  adapter: Adapter,
+  query: AccessInspectionQuery<Adapter["organizationField"], AdapterBroadCapability<Adapter>>,
+  options?: AccessInspectionOptions<SupportedAssignmentStatuses<Adapter["states"]>>,
+): Promise<AccessInspectionResult<Adapter["actionCatalog"][number], SupportedAssignmentStatuses<Adapter["states"]>>>;
 export async function inspectAccess<
   Action extends string,
   OrganizationField extends string,
   States extends AssignmentStates,
+  SupportsAllOrganizations extends boolean,
 >(
-  adapter: AccessInspectionAdapter<Action, OrganizationField, States>,
-  query: { readonly principalId: string } & Record<OrganizationField, string>,
+  adapter: AccessInspectionAdapter<Action, OrganizationField, States, SupportsAllOrganizations>,
+  query: AccessInspectionQuery<OrganizationField, SupportsAllOrganizations>,
   options?: AccessInspectionOptions<SupportedAssignmentStatuses<States>>,
 ): Promise<AccessInspectionResult<Action, SupportedAssignmentStatuses<States>>> {
   if (!adapter || typeof adapter !== "object") contractFault("adapter must be a valid inspection object");
@@ -562,13 +597,30 @@ export async function inspectAccess<
   if (statesInput === INVALID_DATA_PROPERTY) contractFault("adapter must declare states as an own enumerable data property");
   const supportedStates = snapshotAssignmentStates(statesInput);
   const organizationField = adapter.organizationField;
-  if (typeof adapter.read !== "function" || typeof organizationField !== "string" || organizationField === "principalId") {
-    contractFault("adapter organization field must differ from principalId and read must be a function");
+  if (typeof adapter.read !== "function" || typeof organizationField !== "string" ||
+    organizationField === "principalId" || organizationField === "organizationScope") {
+    contractFault("adapter organization field must differ from reserved query fields and read must be a function");
   }
-  const queryRecord = dataRecord(query, ["principalId", organizationField]);
-  if (!queryRecord || typeof queryRecord.principalId !== "string" || queryRecord.principalId.length === 0 ||
-    typeof queryRecord[organizationField] !== "string" || queryRecord[organizationField].length === 0) {
-    contractFault("required principal and organization query values must be valid data properties");
+  const broadCapability = ownEnumerableDataProperty(adapter, "supportsAllOrganizations");
+  if (broadCapability !== INVALID_DATA_PROPERTY && broadCapability !== undefined && broadCapability !== false && broadCapability !== true) {
+    contractFault("supportsAllOrganizations must be a boolean data property when declared");
+  }
+  const queryRecord = dataRecord(query, ["principalId", organizationField, "organizationScope"]);
+  if (!queryRecord || typeof queryRecord.principalId !== "string" || queryRecord.principalId.length === 0) {
+    contractFault("principal query value must be a valid data property");
+  }
+  const allOrganizations = Object.hasOwn(queryRecord, "organizationScope");
+  let organizationId: string | undefined;
+  if (allOrganizations) {
+    if (Object.keys(queryRecord).length !== 2 || queryRecord.organizationScope !== "all-organizations") {
+      contractFault("all-organizations query must use only the explicit organizationScope selector");
+    }
+    if (broadCapability !== true) return Object.freeze({ status: "unsupported" });
+  } else {
+    if (Object.keys(queryRecord).length !== 2 || typeof queryRecord[organizationField] !== "string" || queryRecord[organizationField].length === 0) {
+      contractFault("required principal and organization query values must be valid data properties");
+    }
+    organizationId = queryRecord[organizationField] as string;
   }
   const optionRecord = options === undefined ? undefined : dataRecord(options, ["now", "assignmentStatuses"]);
   if (options !== undefined && optionRecord === undefined) {
@@ -605,9 +657,10 @@ export async function inspectAccess<
   }
 
   const principalId = queryRecord.principalId as string;
-  const organizationId = queryRecord[organizationField] as string;
   const readAdapter = adapter.read;
-  const readQuery = Object.freeze({ principalId, [organizationField]: organizationId }) as { readonly principalId: string } & Record<OrganizationField, string>;
+  const readQuery = Object.freeze(allOrganizations
+    ? { principalId, organizationScope: "all-organizations" as const }
+    : { principalId, [organizationField]: organizationId }) as AccessInspectionQuery<OrganizationField, SupportsAllOrganizations>;
   const result: unknown = await readAdapter.call(adapter, readQuery, readContext);
   const read = dataRecord(result, ["status", "assignments", "directEntries", "roleDefinitions"]);
   if (!read || (read.status !== "ok" && read.status !== "unsupported" && read.status !== "unavailable")) {
@@ -645,7 +698,7 @@ export async function inspectAccess<
     }
     definitionByName.set(definition.name, {
       definition,
-      applicableActions: definition.actions.filter((action) => action.scope === undefined || applicable(action.scope, organizationId)),
+      applicableActions: definition.actions.filter((action) => allOrganizations || action.scope === undefined || applicable(action.scope, organizationId)),
     });
   }
 
@@ -654,7 +707,7 @@ export async function inspectAccess<
   const seenAssignmentIds = new Set<string>();
   for (const assignment of assignmentRows) {
     if (assignment.principalId !== principalId) contractFault("adapter returned an assignment for another principal");
-    if (!applicable(assignment.scope, organizationId)) continue;
+    if (!allOrganizations && !applicable(assignment.scope, organizationId)) continue;
     if (seenAssignmentIds.has(assignment.id)) contractFault(`duplicate assignment identity ${assignment.id}`);
     seenAssignmentIds.add(assignment.id);
     const role = definitionByName.get(assignment.roleName);
@@ -675,7 +728,7 @@ export async function inspectAccess<
   const seenEntryIds = new Set<string>();
   for (const entry of directEntries) {
     if (entry.principalId !== principalId) contractFault("adapter returned a direct entry for another principal");
-    if (!applicable(entry.scope, organizationId)) continue;
+    if (!allOrganizations && !applicable(entry.scope, organizationId)) continue;
     if (seenEntryIds.has(entry.id)) contractFault(`duplicate direct-entry identity ${entry.id}`);
     if (!actions.has(entry.action)) contractFault(`unknown direct action ${entry.action}`);
     seenEntryIds.add(entry.id);
