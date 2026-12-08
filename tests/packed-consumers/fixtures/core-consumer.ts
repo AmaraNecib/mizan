@@ -36,6 +36,25 @@ const codeMapped: AccessInspectionAdapter<"records:read" | "records:manage", "or
     ], directEntries: [] };
   },
 };
+const broadMapped: AccessInspectionAdapter<"records:read", "orgId", typeof allStates, true> = {
+  supportsAllOrganizations: true,
+  states: allStates,
+  organizationField: "orgId",
+  actionCatalog: ["records:read"],
+  roleDefinitions: { kind: "code", definitions: [{ name: "reader", actions: [{ action: "records:read" }] }] },
+  async read(query) {
+    if ("organizationScope" in query && query.organizationScope !== "all-organizations") {
+      throw new Error("unexpected broad query selector");
+    }
+    return { status: "ok", assignments: [
+      { id: "acme-reader", principalId: "p-1", roleName: "reader", scope: { kind: "organization", id: "org-a" } },
+      { id: "beta-reader", principalId: "p-1", roleName: "reader", scope: { kind: "organization", id: "org-b" } },
+    ], directEntries: [
+      { id: "global-grant", principalId: "p-1", action: "records:read", effect: "grant", scope: { kind: "global" } },
+      { id: "beta-deny", principalId: "p-1", action: "records:read", effect: "deny", scope: { kind: "organization", id: "org-b" } },
+    ] };
+  },
+};
 const stateAlias = codeMapped.states;
 const activeState: "active" = stateAlias.ACTIVE;
 const futureState: "future" = stateAlias.FUTURE;
@@ -87,6 +106,12 @@ const unavailableMapped: AccessInspectionAdapter<"records:read", "orgId", typeof
 if (false) {
   // @ts-expect-error this adapter does not advertise expired assignments
   void inspectAccess(codeMapped, { principalId: "p-1", orgId: "org-a" }, { assignmentStatuses: ["expired"] });
+  // @ts-expect-error a scoped-only adapter cannot accept an all-organizations query
+  void inspectAccess(codeMapped, { principalId: "p-1", organizationScope: "all-organizations" });
+  // @ts-expect-error the broad query still requires the explicit selector value
+  void inspectAccess(broadMapped, { principalId: "p-1", organizationScope: "all" });
+  // @ts-expect-error all-organizations query cannot also name an organization
+  void inspectAccess(broadMapped, { principalId: "p-1", orgId: "org-a", organizationScope: "all-organizations" });
   // @ts-expect-error helper output exposes only requested canonical properties
   void stateAlias.EXPIRED;
   // @ts-expect-error explicit state values remain literal-narrow through the adapter property
@@ -143,6 +168,18 @@ const invalidRoleAction: InspectionAction<"records:read"> = { action: "records:r
 void invalidRoleAction;
 
 export async function run(): Promise<void> {
+  const broadResult = await inspectAccess(broadMapped, { principalId: "p-1", organizationScope: "all-organizations" });
+  assert(broadResult.status === "ok", "explicit broad query returns a complete report");
+  if (broadResult.status === "ok") {
+    assert(broadResult.report.roleAssignments.map(({ id }) => id).join(",") === "acme-reader,beta-reader",
+      "broad reports preserve distinct organization assignment origins");
+    assert(broadResult.report.directAllows[0]?.scope.kind === "global" && broadResult.report.directDenies[0]?.scope.kind === "organization",
+      "broad reports preserve global grant and organization denial origins");
+    const betaOnly = broadResult.report.roleAssignments.filter((assignment) => assignment.scope.kind === "organization" && assignment.scope.id === "org-b");
+    assert(betaOnly.length === 1 && betaOnly[0]?.id === "beta-reader", "consumers can filter a broad report locally with Array.filter");
+    const arrays: readonly (readonly unknown[])[] = [broadResult.report.roleAssignments, broadResult.report.directAllows, broadResult.report.directDenies];
+    assert(arrays.length === 3, "successful broad reports keep every collection present");
+  }
   const decisionOnly = createMizan();
   decisionOnly.registerSource("decisions", {
     async resolve() { return { status: "facts", facts: [{ permission: "records:read", effect: "grant" }] }; },
@@ -219,6 +256,17 @@ export async function run(): Promise<void> {
   assert(unsupportedDefault.status === "unsupported" && futureOnlyReads === 0,
     "a missing ACTIVE capability is unsupported before read, never widened");
   const uncheckedInspect = inspectAccess as unknown as (adapter: unknown, query: unknown, options: unknown) => Promise<unknown>;
+  const unsupportedBroad = await uncheckedInspect(futureOnlyMapped, { principalId: "p-1", organizationScope: "all-organizations" }, undefined);
+  assert(typeof unsupportedBroad === "object" && unsupportedBroad !== null &&
+    "status" in unsupportedBroad && unsupportedBroad.status === "unsupported" && futureOnlyReads === 0,
+    "scoped-only adapters reject broad requests before reading");
+  let missingOrganizationRejected = false;
+  try {
+    await uncheckedInspect(codeMapped, { principalId: "p-1" }, undefined);
+  } catch (error) {
+    missingOrganizationRejected = error instanceof Error && /organization/i.test(error.message);
+  }
+  assert(missingOrganizationRejected, "omitting organization scope is invalid, never broad");
   const unsupportedSelection = await uncheckedInspect(futureOnlyMapped, { principalId: "p-1", orgId: "org-a" }, {
     now: () => Date.parse("2026-01-07T12:00:00Z"), assignmentStatuses: ["expired"],
   });

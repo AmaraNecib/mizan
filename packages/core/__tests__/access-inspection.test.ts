@@ -47,6 +47,108 @@ function adapter(overrides: Partial<Omit<TestAccessInspectionAdapter, "states">>
 }
 
 describe("inspectAccess", () => {
+  it("inspects all organizations only when the adapter declares broad support", async () => {
+    const broadContexts: string[][] = [];
+    const broadSource: AccessInspectionAdapter<
+      "invoice:approve",
+      "orgId",
+      typeof testAssignmentStates,
+      true
+    > = {
+      supportsAllOrganizations: true,
+      organizationField: "orgId",
+      actionCatalog: ["invoice:approve"],
+      roleDefinitions: { kind: "stored" },
+      states: testAssignmentStates,
+      async read(query, context) {
+        expect(query).toEqual({ principalId: "sara", organizationScope: "all-organizations" });
+        expect(Object.isFrozen(query)).toBe(true);
+        broadContexts.push([...context.assignmentStatuses]);
+        return {
+          status: "ok",
+          assignments: [
+            { id: "acme-active", principalId: "sara", roleName: "finance_manager", scope: { kind: "organization", id: "acme" } },
+            { id: "beta-expired", principalId: "sara", roleName: "finance_manager", scope: { kind: "organization", id: "beta" }, expiresAt: "2025-01-01T00:00:00Z" },
+            { id: "nour-active", principalId: "sara", roleName: "auditor", scope: { kind: "organization", id: "nour" } },
+          ],
+          directEntries: [
+            { id: "global-grant", principalId: "sara", action: "invoice:approve", effect: "grant", scope: { kind: "global" } },
+            { id: "beta-deny", principalId: "sara", action: "invoice:approve", effect: "deny", scope: { kind: "organization", id: "beta" } },
+          ],
+          roleDefinitions: [
+            { name: "finance_manager", actions: [{ action: "invoice:approve", scope: { kind: "organization", id: "acme" } }] },
+            { name: "auditor", actions: [{ action: "invoice:approve", scope: { kind: "organization", id: "nour" } }] },
+          ],
+        };
+      },
+    };
+    let narrowReads = 0;
+    const narrowSource = adapter({ async read() {
+      narrowReads += 1;
+      return { status: "ok", assignments: [], directEntries: [], roleDefinitions: [] };
+    } });
+    const allQuery = { principalId: "sara", organizationScope: "all-organizations" } as const;
+    const active = await inspectAccess(broadSource, allQuery, { now: () => fixedInspectionInstant });
+    expect(active.status).toBe("ok");
+    if (active.status !== "ok") throw new Error("expected complete broad report");
+    expect(active.report.roleAssignments.map(({ id, assignmentStatus, scope }) => ({ id, assignmentStatus, scope }))).toEqual([
+      { id: "acme-active", assignmentStatus: "active", scope: { kind: "organization", id: "acme" } },
+      { id: "nour-active", assignmentStatus: "active", scope: { kind: "organization", id: "nour" } },
+    ]);
+    expect(active.report.directAllows.map(({ id, scope }) => ({ id, scope }))).toEqual([{ id: "global-grant", scope: { kind: "global" } }]);
+    expect(active.report.directDenies).toEqual([{ id: "beta-deny", principalId: "sara", action: "invoice:approve", effect: "deny", scope: { kind: "organization", id: "beta" } }]);
+    expect(active.report.roleAssignments.map(({ actions }) => actions[0]?.scope)).toEqual([
+      { kind: "organization", id: "acme" },
+      { kind: "organization", id: "nour" },
+    ]);
+
+    const history = await inspectAccess(broadSource, allQuery, {
+      now: () => fixedInspectionInstant,
+      assignmentStatuses: ["active", "expired"],
+    });
+    expect(history.status).toBe("ok");
+    if (history.status !== "ok") throw new Error("expected complete history report");
+    expect(history.report.roleAssignments.map(({ id, assignmentStatus, scope }) => ({ id, assignmentStatus, scope }))).toEqual([
+      { id: "acme-active", assignmentStatus: "active", scope: { kind: "organization", id: "acme" } },
+      { id: "beta-expired", assignmentStatus: "expired", scope: { kind: "organization", id: "beta" } },
+      { id: "nour-active", assignmentStatus: "active", scope: { kind: "organization", id: "nour" } },
+    ]);
+    expect(broadContexts).toEqual([["active"], ["active", "expired"]]);
+
+    const narrowTyped = narrowSource as unknown as AccessInspectionAdapter<"invoice:approve", "orgId", typeof testAssignmentStates, false>;
+    const unsupported = await inspectAccess(narrowTyped, allQuery as never);
+    expect(unsupported).toEqual({ status: "unsupported" });
+    expect(narrowReads).toBe(0);
+
+    const narrowBeta = await inspectAccess(adapter({ async read() {
+      return { status: "ok", assignments: [], directEntries: [], roleDefinitions: [] };
+    } }), { principalId: "sara", orgId: "beta" });
+    expect(narrowBeta).toEqual({ status: "ok", report: { roleAssignments: [], directAllows: [], directDenies: [] } });
+
+    const betaView = await inspectAccess(adapter({ async read() {
+      return { status: "ok", assignments: [], directEntries: [
+        { id: "global-grant", principalId: "sara", action: "invoice:approve", effect: "grant", scope: { kind: "global" } },
+        { id: "beta-deny", principalId: "sara", action: "invoice:approve", effect: "deny", scope: { kind: "organization", id: "beta" } },
+      ], roleDefinitions: [] };
+    } }), { principalId: "sara", orgId: "beta" });
+    expect(betaView).toMatchObject({ status: "ok", report: { directAllows: [{ scope: { kind: "global" } }], directDenies: [{ scope: { kind: "organization", id: "beta" } }] } });
+    const acmeView = await inspectAccess(adapter({ async read() {
+      return { status: "ok", assignments: [], directEntries: [
+        { id: "global-grant", principalId: "sara", action: "invoice:approve", effect: "grant", scope: { kind: "global" } },
+        { id: "beta-deny", principalId: "sara", action: "invoice:approve", effect: "deny", scope: { kind: "organization", id: "beta" } },
+      ], roleDefinitions: [] };
+    } }), { principalId: "sara", orgId: "acme" });
+    expect(acmeView).toMatchObject({ status: "ok", report: { directAllows: [{ scope: { kind: "global" } }], directDenies: [] } });
+
+    let getterCalls = 0;
+    const ambiguous = Object.defineProperties({}, {
+      principalId: { enumerable: true, value: "sara" },
+      orgId: { enumerable: true, value: "beta" },
+      organizationScope: { enumerable: true, get() { getterCalls += 1; return "all-organizations"; } },
+    });
+    await expect(inspectAccess(broadSource, ambiguous as never)).rejects.toThrow(/query|data property/i);
+    expect(getterCalls).toBe(0);
+  });
   it("returns a scoped read-only report with original origins, identity, and restrictions", async () => {
     const report = await inspectAccess(adapter(), { principalId: "sara", orgId: "acme" }, { now: () => fixedInspectionInstant });
     expect(report.status).toBe("ok");
@@ -744,6 +846,116 @@ describe("inspectAccess", () => {
       return { status: "ok", assignments: [], directEntries: [{ id: "d", principalId: "sara", action: "invoice:approve", effect: "grant", scope: { kind: "global" }, schedule: { timezone: "UTC", weeks: new Array(1) } }], roleDefinitions: [] } as never;
     } });
     await expect(inspectAccess(sparseSchedule, { principalId: "sara", orgId: "acme" })).rejects.toThrow(/contract violation/i);
+  });
+
+  it("requires separate host permission before broad inspection reads", async () => {
+    let reads = 0;
+    const broadSource: AccessInspectionAdapter<"invoice:approve", "orgId", typeof testAssignmentStates, true> = {
+      supportsAllOrganizations: true,
+      organizationField: "orgId",
+      actionCatalog: ["invoice:approve"],
+      roleDefinitions: { kind: "stored" },
+      states: testAssignmentStates,
+      async read() {
+        reads += 1;
+        return {
+          status: "ok",
+          assignments: [{ id: "private-broad-assignment", principalId: "sara", roleName: "finance", scope: { kind: "organization", id: "acme" } }],
+          directEntries: [],
+          roleDefinitions: [{ name: "finance", actions: [{ action: "invoice:approve" }] }],
+        };
+      },
+    };
+    const request = { adapter: broadSource, session: undefined, targetPrincipalId: "sara", organizationScope: "all-organizations" as const };
+    const unauthenticated = await handleInspectionRequest(request);
+    expect(unauthenticated.status).toBe(401);
+    expect(unauthenticated.body).not.toContain("private-broad-assignment");
+    expect(reads).toBe(0);
+
+    const narrowOnlyPermission = await handleInspectionRequest({ ...request, session: {
+      principalId: "operator", permissions: ["access:inspect"], organizationIds: ["acme"],
+    } });
+    expect(narrowOnlyPermission.status).toBe(403);
+    expect(narrowOnlyPermission.body).toBe(JSON.stringify({ error: "forbidden" }));
+    expect(narrowOnlyPermission.body).not.toContain("private-broad-assignment");
+    expect(reads).toBe(0);
+
+    const authorized = await handleInspectionRequest({ ...request, session: {
+      principalId: "operator", permissions: ["access:inspect:all"], organizationIds: [],
+    } });
+    expect(authorized.status).toBe(200);
+    expect(JSON.parse(authorized.body)).toHaveProperty("report.roleAssignments.0.id", "private-broad-assignment");
+    expect(reads).toBe(1);
+  });
+
+  it("treats an inherited broad selector as a narrow organization request", async () => {
+    const queries: unknown[] = [];
+    const broadSource: AccessInspectionAdapter<"invoice:approve", "orgId", typeof testAssignmentStates, true> = {
+      supportsAllOrganizations: true,
+      organizationField: "orgId",
+      actionCatalog: ["invoice:approve"],
+      roleDefinitions: { kind: "stored" },
+      states: testAssignmentStates,
+      async read(query) {
+        queries.push(query);
+        return {
+          status: "ok",
+          assignments: [{ id: "acme-assignment", principalId: "sara", roleName: "finance", scope: { kind: "organization", id: "acme" } }],
+          directEntries: [],
+          roleDefinitions: [{ name: "finance", actions: [{ action: "invoice:approve" }] }],
+        };
+      },
+    };
+    const inheritedRequest = Object.assign(Object.create({ organizationScope: "all-organizations" }), {
+      adapter: broadSource,
+      session: { principalId: "operator", permissions: ["access:inspect"], organizationIds: ["acme"] },
+      targetPrincipalId: "sara",
+      orgId: "acme",
+    });
+
+    const result = await handleInspectionRequest(inheritedRequest as never);
+
+    expect(result.status).toBe(200);
+    expect(JSON.parse(result.body)).toHaveProperty("report.roleAssignments.0.id", "acme-assignment");
+    expect(queries).toEqual([{ principalId: "sara", orgId: "acme" }]);
+  });
+
+  it("rejects malformed or accessor-backed own broad selectors before reading", async () => {
+    let reads = 0;
+    let getterCalls = 0;
+    const broadSource: AccessInspectionAdapter<"invoice:approve", "orgId", typeof testAssignmentStates, true> = {
+      supportsAllOrganizations: true,
+      organizationField: "orgId",
+      actionCatalog: ["invoice:approve"],
+      roleDefinitions: { kind: "stored" },
+      states: testAssignmentStates,
+      async read() {
+        reads += 1;
+        return { status: "ok", assignments: [], directEntries: [], roleDefinitions: [] };
+      },
+    };
+    const base = {
+      adapter: broadSource,
+      session: { principalId: "operator", permissions: ["access:inspect:all"], organizationIds: [] },
+      targetPrincipalId: "sara",
+    };
+    const accessorRequest = Object.defineProperty({ ...base }, "organizationScope", {
+      enumerable: true,
+      get() {
+        getterCalls += 1;
+        return "all-organizations";
+      },
+    });
+    const malformedRequest = { ...base, organizationScope: "all" };
+    const ambiguousRequest = { ...base, organizationScope: "all-organizations", orgId: "acme" };
+
+    for (const request of [accessorRequest, malformedRequest, ambiguousRequest]) {
+      const result = await handleInspectionRequest(request as never);
+      expect(result.status).toBe(400);
+      expect(result.body).toBe(JSON.stringify({ error: "invalid request" }));
+      expect(reads).toBe(0);
+    }
+    expect(getterCalls).toBe(0);
   });
 
   it("lets a host route authorize before reading and returns the report only after authorization", async () => {
