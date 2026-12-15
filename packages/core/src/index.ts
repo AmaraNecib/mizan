@@ -23,6 +23,9 @@ export { defineStates, inspectAccess } from "./access-inspection.js";
 export type { AssignmentStatus, AssignmentStatusName, ScheduleWindow } from "./access-inspection.js";
 export type {
   AccessInspectionAdapter,
+  AccessInspectionQuery,
+  AllOrganizationsInspectionQuery,
+  OrganizationInspectionQuery,
   AccessInspectionOptions,
   AccessInspectionReadContext,
   AccessInspectionReadResult,
