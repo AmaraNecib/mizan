@@ -21,14 +21,15 @@ function assert(condition: unknown, message: string): asserts condition {
 
 const codeStates = defineStates("ACTIVE", "FUTURE");
 const allStates = defineStates("ACTIVE", "FUTURE", "OUTSIDE_SCHEDULE", "EXPIRED");
+const literalRoleDefinitions = { kind: "code", definitions: [
+  { name: "reader", actions: [{ action: "records:read" }] },
+  { name: "auditor", actions: [{ action: "records:read" }] },
+] } as const;
 const codeMapped: AccessInspectionAdapter<"records:read" | "records:manage", "orgId", typeof codeStates> = {
   states: codeStates,
   organizationField: "orgId",
   actionCatalog: ["records:read", "records:manage"],
-  roleDefinitions: { kind: "code", definitions: [
-    { name: "reader", actions: [{ action: "records:read" }] },
-    { name: "auditor", actions: [{ action: "records:read" }] },
-  ] },
+  roleDefinitions: literalRoleDefinitions,
   async read() {
     return { status: "ok", assignments: [
       { id: "a1", principalId: "p-1", roleName: "reader", scope: { kind: "organization", id: "org-a" } },
@@ -131,7 +132,12 @@ const storedMapped: AccessInspectionAdapter<"records:read" | "records:manage", "
   actionCatalog: ["records:read", "records:manage"],
   roleDefinitions: { kind: "stored" },
   async read() {
-    return { status: "ok", assignments: [], directEntries: [], roleDefinitions: [] };
+    return {
+      status: "ok",
+      assignments: [{ id: "stored-reader", principalId: "p-1", roleName: "reader", scope: { kind: "organization", id: "org-a" } }],
+      directEntries: [],
+      roleDefinitions: [{ name: "reader", actions: [{ action: "records:read" }] }],
+    };
   },
 };
 if (false) {
@@ -186,7 +192,7 @@ export async function run(): Promise<void> {
   });
   assert((await decisionOnly.forPrincipal("p-1").can("records:read")), "decision-only source works without inspection support");
 
-  const inspection = await inspectAccess(codeMapped, { principalId: "p-1", orgId: "org-a" });
+  const inspection = await inspectAccess({ ...codeMapped, roleDefinitions: literalRoleDefinitions }, { principalId: "p-1", orgId: "org-a" });
   if (false) {
     // @ts-expect-error report is available only after narrowing status to ok
     void inspection.report;
@@ -195,6 +201,13 @@ export async function run(): Promise<void> {
   if (inspection.status === "ok") {
     const action: "records:read" | "records:manage" | undefined = inspection.report.roleAssignments[0]?.actions[0]?.action;
     assert(action === "records:read", "packed inspection retains the typed code-defined action");
+    const role: "reader" | "auditor" | undefined = inspection.report.roleAssignments[0]?.roleName;
+    assert(role === "reader", "packed inspection retains literal code-owned role names");
+    if (false) {
+      // @ts-expect-error the adapter does not declare this role
+      const misspelledRole: (typeof inspection.report.roleAssignments)[number]["roleName"] = "auditro";
+      void misspelledRole;
+    }
     const auditorRows = inspection.report.roleAssignments.filter((assignment) => assignment.roleName === "auditor");
     assert(auditorRows.length === 1 && auditorRows[0]?.id === "a2", "consumer can filter role rows without losing origin identity");
     assert(inspection.report.roleAssignments.filter((assignment) => assignment.actions.some((item) => item.action === "records:read")).length === 2,
@@ -278,7 +291,26 @@ export async function run(): Promise<void> {
   });
   assert(unavailable.status === "unavailable" && !("report" in unavailable), "unavailable inspection never returns a partial report");
   const stored = await inspectAccess(storedMapped, { principalId: "p-1", workspaceId: "org-a" });
-  assert(stored.status === "ok" && stored.report.directDenies.length === 0, "stored definitions support the required host scope");
+  assert(stored.status === "ok" && stored.report.roleAssignments[0]?.actions[0]?.action === "records:read",
+    "packed stored definitions map a nonempty assignment");
+  const removedStoredGrant: AccessInspectionAdapter<"records:read" | "records:manage", "orgId", typeof storedStates> = {
+    states: storedStates,
+    organizationField: "orgId",
+    actionCatalog: ["records:read", "records:manage"],
+    roleDefinitions: { kind: "stored" },
+    async read() {
+      return {
+        status: "ok",
+        assignments: [{ id: "reader-after-revoke", principalId: "p-1", roleName: "reader", scope: { kind: "organization", id: "org-a" } }],
+        directEntries: [],
+        roleDefinitions: [{ name: "reader", actions: [] }],
+      };
+    },
+  };
+  const revoked = await inspectAccess(removedStoredGrant, { principalId: "p-1", orgId: "org-a" });
+  assert(revoked.status === "ok" && revoked.report.roleAssignments[0]?.roleName === "reader" &&
+    revoked.report.roleAssignments[0]?.actions.length === 0,
+  "a still-present stored role with its grant removed does not regain the code-owned grant");
 
   const normalized = expandRoles(
     [{ name: "reader", permissions: [{ permission: "records:read", effect: "grant" }] }],
