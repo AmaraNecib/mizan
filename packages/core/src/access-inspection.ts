@@ -95,14 +95,15 @@ export interface InspectionDirectEntry<Action extends string = string> extends I
   readonly effect: "grant" | "deny";
 }
 
-export interface InspectionRoleAssignmentReport<Action extends string = string, Status extends AssignmentStatus = AssignmentStatus> extends InspectionRoleAssignment {
+export interface InspectionRoleAssignmentReport<Action extends string = string, Status extends AssignmentStatus = AssignmentStatus, RoleName extends string = string> extends InspectionRoleAssignment {
+  readonly roleName: RoleName;
   readonly assignmentStatus: Status;
   readonly scheduleWindow: ScheduleWindow;
   readonly actions: readonly InspectionAction<Action>[];
 }
 
-export interface AccessInspectionReport<Action extends string = string, Status extends AssignmentStatus = AssignmentStatus> {
-  readonly roleAssignments: readonly InspectionRoleAssignmentReport<Action, Status>[];
+export interface AccessInspectionReport<Action extends string = string, Status extends AssignmentStatus = AssignmentStatus, RoleName extends string = string> {
+  readonly roleAssignments: readonly InspectionRoleAssignmentReport<Action, Status, RoleName>[];
   readonly directAllows: readonly InspectionDirectEntry<Action>[];
   readonly directDenies: readonly InspectionDirectEntry<Action>[];
 }
@@ -172,10 +173,18 @@ export type AccessInspectionAdapter<
   ? { /** Declare true only when this adapter can return every organization's complete view. */ readonly supportsAllOrganizations: true }
   : { readonly supportsAllOrganizations?: false });
 
-export type AccessInspectionResult<Action extends string, Status extends AssignmentStatus = AssignmentStatus> =
+export type AccessInspectionResult<Action extends string, Status extends AssignmentStatus = AssignmentStatus, RoleName extends string = string> =
   | { readonly status: "unsupported" }
   | { readonly status: "unavailable" }
-  | { readonly status: "ok"; readonly report: AccessInspectionReport<Action, Status> };
+  | { readonly status: "ok"; readonly report: AccessInspectionReport<Action, Status, RoleName> };
+
+type InspectionRoleNames<Adapter> = Adapter extends { readonly roleDefinitions: infer Authority }
+  ? Authority extends { readonly kind: "code"; readonly definitions: infer Definitions extends readonly { readonly name: string }[] }
+    ? Definitions extends readonly [] ? never : Definitions[number]["name"]
+    : Authority extends { readonly kind: "code" }
+      ? never
+      : string
+  : string;
 
 type AnyAccessInspectionAdapter = AccessInspectionAdapter<string, string, AssignmentStates, boolean>;
 type AdapterBroadCapability<Adapter> = Adapter extends AccessInspectionAdapter<infer _Action, infer _Field, infer _States, infer Broad> ? Broad : false;
@@ -581,7 +590,7 @@ export function inspectAccess<const Adapter extends AnyAccessInspectionAdapter>(
   adapter: Adapter,
   query: AccessInspectionQuery<Adapter["organizationField"], AdapterBroadCapability<Adapter>>,
   options?: AccessInspectionOptions<SupportedAssignmentStatuses<Adapter["states"]>>,
-): Promise<AccessInspectionResult<Adapter["actionCatalog"][number], SupportedAssignmentStatuses<Adapter["states"]>>>;
+): Promise<AccessInspectionResult<Adapter["actionCatalog"][number], SupportedAssignmentStatuses<Adapter["states"]>, InspectionRoleNames<Adapter>>>;
 export async function inspectAccess<
   Action extends string,
   OrganizationField extends string,

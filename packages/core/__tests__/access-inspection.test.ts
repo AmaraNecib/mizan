@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { evaluate } from "../src/direct-evaluation.js";
+import { createMizan, type AuthorizationFact } from "../src/index.js";
 import { defineStates, inspectAccess, type AccessInspectionAdapter, type AssignmentStates } from "../src/access-inspection.js";
 import { handleInspectionRequest } from "./fixtures/access-inspection-host.js";
 
@@ -7,6 +8,11 @@ const definitions = [{ name: "finance", actions: [
   { action: "invoice:approve", scope: { kind: "organization" as const, id: "acme" }, startsAt: "2025-01-01T00:00:00.000Z", expiresAt: "2026-01-01T00:00:00.000Z", restrictions: { resource: "invoice" } },
   { action: "invoice:delete", scope: { kind: "organization" as const, id: "beta" } },
 ] }] as const;
+
+const betaAcmeDirectEntries = [
+  { id: "global-grant", principalId: "sara", action: "invoice:approve", effect: "grant", scope: { kind: "global" } },
+  { id: "beta-deny", principalId: "sara", action: "invoice:approve", effect: "deny", scope: { kind: "organization", id: "beta" } },
+] as const;
 
 const fixedInspectionInstant = Date.parse("2025-06-02T10:00:00.000Z");
 const testAssignmentStates = defineStates("ACTIVE", "FUTURE", "OUTSIDE_SCHEDULE", "EXPIRED");
@@ -120,25 +126,34 @@ describe("inspectAccess", () => {
     expect(unsupported).toEqual({ status: "unsupported" });
     expect(narrowReads).toBe(0);
 
-    const narrowBeta = await inspectAccess(adapter({ async read() {
-      return { status: "ok", assignments: [], directEntries: [], roleDefinitions: [] };
-    } }), { principalId: "sara", orgId: "beta" });
-    expect(narrowBeta).toEqual({ status: "ok", report: { roleAssignments: [], directAllows: [], directDenies: [] } });
+    const narrowBetaAdapter = adapter({ async read() {
+      return {
+        status: "ok",
+        assignments: [{ id: "sara-beta-expired", principalId: "sara", roleName: "finance", scope: { kind: "organization", id: "beta" }, expiresAt: "2024-01-01T00:00:00.000Z" }],
+        directEntries: betaAcmeDirectEntries,
+        roleDefinitions: definitions,
+      };
+    } });
+    const narrowBeta = await inspectAt(narrowBetaAdapter, { principalId: "sara", orgId: "beta" }, () => fixedInspectionInstant);
+    expect(narrowBeta).toEqual({ status: "ok", report: { roleAssignments: [], directAllows: [{ ...betaAcmeDirectEntries[0] }], directDenies: [{ ...betaAcmeDirectEntries[1] }] } });
+    const narrowBetaHistory = await inspectAccess(narrowBetaAdapter, { principalId: "sara", orgId: "beta" }, { now: () => fixedInspectionInstant, assignmentStatuses: ["expired"] });
+    expect(narrowBetaHistory).toMatchObject({ status: "ok", report: { roleAssignments: [{ id: "sara-beta-expired", assignmentStatus: "expired" }] } });
 
-    const betaView = await inspectAccess(adapter({ async read() {
-      return { status: "ok", assignments: [], directEntries: [
-        { id: "global-grant", principalId: "sara", action: "invoice:approve", effect: "grant", scope: { kind: "global" } },
-        { id: "beta-deny", principalId: "sara", action: "invoice:approve", effect: "deny", scope: { kind: "organization", id: "beta" } },
-      ], roleDefinitions: [] };
-    } }), { principalId: "sara", orgId: "beta" });
-    expect(betaView).toMatchObject({ status: "ok", report: { directAllows: [{ scope: { kind: "global" } }], directDenies: [{ scope: { kind: "organization", id: "beta" } }] } });
-    const acmeView = await inspectAccess(adapter({ async read() {
-      return { status: "ok", assignments: [], directEntries: [
-        { id: "global-grant", principalId: "sara", action: "invoice:approve", effect: "grant", scope: { kind: "global" } },
-        { id: "beta-deny", principalId: "sara", action: "invoice:approve", effect: "deny", scope: { kind: "organization", id: "beta" } },
-      ], roleDefinitions: [] };
-    } }), { principalId: "sara", orgId: "acme" });
-    expect(acmeView).toMatchObject({ status: "ok", report: { directAllows: [{ scope: { kind: "global" } }], directDenies: [] } });
+    const betaView = await inspectAccess(narrowBetaAdapter, { principalId: "sara", orgId: "beta" });
+    const acmeView = await inspectAccess(narrowBetaAdapter, { principalId: "sara", orgId: "acme" });
+    expect(betaView).toMatchObject({ status: "ok", report: { directAllows: [{ id: "global-grant" }], directDenies: [{ id: "beta-deny" }] } });
+    expect(acmeView).toMatchObject({ status: "ok", report: { directAllows: [{ id: "global-grant" }], directDenies: [] } });
+
+    const decisionFacts: AuthorizationFact[] = betaAcmeDirectEntries.map(({ action, effect, scope }) => ({
+      permission: action,
+      effect,
+      ...(scope.kind === "organization" ? { scope: scope.id } : {}),
+    }));
+    const authorizer = createMizan();
+    authorizer.registerSource("direct-entries", { async resolve() { return { status: "facts", facts: decisionFacts }; } });
+    const principal = authorizer.forPrincipal("sara");
+    await expect(principal.decide("invoice:approve", { scope: "beta" })).resolves.toMatchObject({ decision: "deny", reason: "matching-denial" });
+    await expect(principal.decide("invoice:approve", { scope: "acme" })).resolves.toMatchObject({ decision: "allow" });
 
     let getterCalls = 0;
     const ambiguous = Object.defineProperties({}, {
@@ -187,6 +202,33 @@ describe("inspectAccess", () => {
     expect(result.report.roleAssignments.map(({ id }) => id)).toEqual(["permanent", "start-inclusive", "schedule-open"]);
     expect(result.report.directAllows).toEqual([]);
     expect(result.report.directDenies).toEqual([]);
+  });
+
+  it("returns unavailable without a partial report when host grant reads succeed but deny acquisition fails", async () => {
+    const acquisitions: string[] = [];
+    const hostAdapter = adapter({ async read() {
+      const grants = await (async () => {
+        acquisitions.push("grants");
+        return { status: "ok" as const, entries: [{ id: "grant", permission: "invoice:approve" }] };
+      })();
+      if (grants.status !== "ok") return { status: "unavailable" as const };
+      const denials = await (async () => {
+        acquisitions.push("denials");
+        return { status: "unavailable" as const };
+      })();
+      if (denials.status !== "ok") return { status: "unavailable" as const };
+      return {
+        status: "ok" as const,
+        assignments: [],
+        directEntries: [],
+        roleDefinitions: [],
+      };
+    } });
+
+    const result = await inspectAccess(hostAdapter, { principalId: "sara", orgId: "beta" });
+    expect(acquisitions).toEqual(["grants", "denials"]);
+    expect(result).toEqual({ status: "unavailable" });
+    expect(result).not.toHaveProperty("report");
   });
 
   it("returns a successful empty report when assignments exist but none are active", async () => {
