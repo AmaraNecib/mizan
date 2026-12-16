@@ -1,5 +1,5 @@
-import { defineStates, inspectAccess } from "./access-inspection.js";
-import type { AccessInspectionAdapter, AccessInspectionResult } from "./access-inspection.js";
+import { defineStates, inspectAccess } from "../src/access-inspection.js";
+import type { AccessInspectionAdapter, AccessInspectionResult } from "../src/access-inspection.js";
 
 type Equal<Left, Right> = (<T>() => T extends Left ? 1 : 2) extends (<T>() => T extends Right ? 1 : 2) ? true : false;
 type Assert<Value extends true> = Value;
@@ -40,9 +40,10 @@ const widenedAdapter = { ...codeAdapter, actionCatalog: ["read", "write"] as str
 const widenedResult = inspectAccess(widenedAdapter, { principalId: "p", organizationId: "o" });
 type WidenedNames = Assert<Equal<RowRoleName<typeof widenedResult>, string>>;
 
-const mixedAdapter = { ...codeAdapter, roleDefinitions: Math.random() ? codeAdapter.roleDefinitions : { kind: "stored" as const } };
-const mixedResult = inspectAccess(mixedAdapter, { principalId: "p", organizationId: "o" });
-type MixedNames = Assert<Equal<RowRoleName<typeof mixedResult>, string>>;
+function inspectMixed(roleDefinitions: typeof codeAdapter.roleDefinitions | { readonly kind: "stored" }) {
+  return inspectAccess({ ...codeAdapter, roleDefinitions }, { principalId: "p", organizationId: "o" });
+}
+type MixedNames = Assert<Equal<RowRoleName<ReturnType<typeof inspectMixed>>, string>>;
 
 type LegacyReport = AccessInspectionResult<"read">;
 type LegacyNames = Assert<Equal<Extract<LegacyReport, { status: "ok" }> extends { report: infer Report } ? Report extends { roleAssignments: readonly (infer Assignment)[] } ? Assignment extends { roleName: infer Name } ? Name : never : never : never, string>>;
