@@ -66,24 +66,84 @@ export type EvidencePlan<Context> = {
   readonly recognitionDomains: readonly string[];
   readonly resolve: (query: SourceQuery<Context>) => Awaitable<PlanResolution>;
 };
-export type IndeterminateCode = "evidence-unavailable" | "evidence-incomplete" | "assurance-unmet" | "cancelled" | "guard-unavailable" | "guard-expired" | "condition-unavailable";
+export type IndeterminateCode = "evidence-unavailable" | "evidence-incomplete" | "assurance-unmet" | "cancelled" | "guard-unavailable" | "guard-expired" | "condition-unavailable" | "grant-unavailable";
 export type Decision = CoreDecision
   | { readonly outcome: "deny"; readonly code: "unrouted-action" | "guard-denied" | "condition-denied" }
   | { readonly outcome: "indeterminate"; readonly code: IndeterminateCode };
-export type ActionDefinition<Context, Risk extends string, Resource = never> = {
+export type ActionGrantObservation =
+  | { readonly status: "match" }
+  | { readonly status: "no-match" }
+  | { readonly status: "deny" }
+  | { readonly status: "grant-unavailable"; readonly code: string }
+  | { readonly status: "unavailable"; readonly code: string };
+export type ActionGrantQuery<Context, Action extends string, Resource> = {
+  readonly action: Action;
+  readonly context: Context;
+  readonly resource: Resource;
+  readonly signal?: CancellationSignal;
+};
+export type ActionGrantRule<Context, Action extends string, Resource> = {
+  readonly action: Action;
+  readonly validate: (value: unknown) => value is Resource;
+  /** One host-protected observation of both grant attributes and shared restrictions. */
+  readonly observe: (query: ActionGrantQuery<Context, Action, Resource>) => Awaitable<ActionGrantObservation>;
+};
+type IsUnion<Value, Whole = Value> = Value extends Whole ? [Whole] extends [Value] ? false : true : never;
+type InvalidExactAction = "" | "*" | `${string}*${string}` | `.${string}` | `${string}.` | `${string}..${string}`
+  | `${string} ${string}` | `${string}\n${string}` | `${string}\t${string}` | `${string}\r${string}`
+  | `${string}\f${string}` | `${string}\v${string}`;
+type ExactAction<Action extends string> = string extends Action ? never
+  : IsUnion<Action> extends true ? never
+    : Action extends InvalidExactAction ? never : Action;
+type ActionGrantBuilder<Context, Action extends string, Resource> = {
+  readonly observe: (
+    callback: (query: ActionGrantQuery<Context, Action, Resource>) => Awaitable<ActionGrantObservation>,
+  ) => ActionGrantRule<Context, Action, Resource>;
+};
+export function forAction<Context>() {
+  return {
+    action<Action extends string, Resource>(
+      key: Action & ExactAction<Action>,
+      validate: (value: unknown) => value is Resource,
+    ): ActionGrantBuilder<Context, Action, Resource> {
+      return {
+        observe: (callback) => ({ action: key, validate, observe: callback }),
+      };
+    },
+  };
+}
+type ActionBase<Context, Risk extends string> = {
   readonly source: EvidencePlan<Context>;
   readonly recognitionRequirements: readonly string[];
   readonly guards?: readonly Guard<Context>[];
   readonly policy?: ActionPolicy<Risk>;
-} & ([Resource] extends [never]
-  ? { readonly condition?: null }
-  : { readonly condition: ResourceCondition<Context, Resource> });
+};
+export type ActionDefinition<Context, Risk extends string, Resource = never> = ActionBase<Context, Risk> & (
+  [Resource] extends [never] ? { readonly condition?: null } : { readonly condition: ResourceCondition<Context, Resource> }
+);
+export type GrantActionDefinition<Context, Risk extends string, Action extends string, Resource> = ActionBase<Context, Risk> & {
+  readonly grant: ActionGrantRule<Context, Action, Resource>;
+  readonly condition?: never;
+};
 export type RouteDefinition<Context, Risk extends string, Resource = never> = ActionDefinition<Context, Risk, Resource>;
-type ResourceOf<Definition> = Definition extends { readonly condition?: infer Condition }
-  ? [NonNullable<Condition>] extends [never] ? never
-    : NonNullable<Condition> extends { readonly validate: (value: unknown) => value is infer Resource } ? Resource : never
-  : never;
-type CheckedAction<Context, Risk extends string, Definition> = ActionDefinition<Context, Risk, ResourceOf<Definition>>;
+type ResourceOf<Definition> = Definition extends { readonly grant: { readonly validate: (value: unknown) => value is infer Resource } }
+  ? Resource
+  : Definition extends { readonly condition?: infer Condition }
+    ? [NonNullable<Condition>] extends [never] ? never
+      : NonNullable<Condition> extends { readonly validate: (value: unknown) => value is infer Resource } ? Resource : never
+    : never;
+type GrantKeyMatches<Definition, Key extends string> = Definition extends { readonly grant: { readonly action: infer Action } }
+  ? Action extends Key ? Key extends Action ? unknown : never : never
+  : unknown;
+type CheckedAction<Context, Risk extends string, Definition, Key extends string> = ActionBase<Context, Risk>
+  & GrantKeyMatches<Definition, Key>
+  & (Definition extends { readonly grant: infer Grant }
+    ? Grant extends ActionGrantRule<Context, Key, ResourceOf<Definition>>
+      ? { readonly grant: Grant; readonly condition?: never }
+      : never
+    : [ResourceOf<Definition>] extends [never]
+      ? { readonly condition?: null }
+      : { readonly condition: ResourceCondition<Context, ResourceOf<Definition>> });
 type ActionCalls<Actions> = {
   [Key in keyof Actions & string]: [ResourceOf<Actions[Key]>] extends [never]
     ? [action: Key] : [action: Key, resource: ResourceOf<Actions[Key]>];
@@ -105,6 +165,7 @@ type ActionConfig<Context, Risk extends string> = {
     readonly validate: (value: unknown) => value is unknown;
     readonly test: (context: Context, resource: never) => Awaitable<ConditionOutcome>;
   } | null;
+  readonly grant?: ActionGrantRule<Context, string, unknown>;
   readonly policy?: ActionPolicy<Risk>;
 };
 
@@ -144,6 +205,29 @@ function spendSnapshotBudget(budget: SnapshotBudget | undefined, kind: keyof Sna
   if (!budget) return;
   if (amount > budget[kind]) fault(`Source snapshot exceeds the maximum ${kind} budget`);
   budget[kind] -= amount;
+}
+function grantCandidateFitsBudget(
+  receipts: readonly Receipt[],
+  action: string,
+  scope: Scope,
+): boolean {
+  const budget = snapshotBudget();
+  try {
+    for (const receipt of receipts) {
+      const snapshot = receipt.evidence.snapshot;
+      spendSnapshotBudget(budget, "facts", snapshot.facts.length);
+      spendSnapshotBudget(budget, "knownActions", snapshot.knownActions.length);
+      cloneData(snapshot.facts, "Source facts", 0, new WeakSet(), budget);
+      cloneData(snapshot.knownActions, "Source knownActions", 0, new WeakSet(), budget);
+    }
+    spendSnapshotBudget(budget, "facts", 1);
+    spendSnapshotBudget(budget, "entries", 1);
+    cloneData({ permission: action, effect: "grant", scope }, "Grant candidate", 0, new WeakSet(), budget);
+    return true;
+  } catch (error) {
+    if (error instanceof ComposeContractFault) return false;
+    throw error;
+  }
 }
 function cloneData(value: unknown, label: string, depth = 0, ancestors = new WeakSet<object>(), budget?: SnapshotBudget): unknown {
   if (depth > 64) fault(`${label} exceeds the maximum data depth`);
@@ -278,6 +362,18 @@ function dataStatus(value: unknown, label: string): unknown {
   const descriptor = Object.getOwnPropertyDescriptor(value, "status");
   if (!descriptor || !("value" in descriptor)) fault(`${label} status must be an own data property`);
   return descriptor.value;
+}
+function readGrantObservation(value: unknown): ActionGrantObservation {
+  const result = recordCopy(value, ["status", "code"], "Action grant observation");
+  if (result.status === "match" || result.status === "no-match" || result.status === "deny") {
+    if (Reflect.ownKeys(result).length !== 1) fault("Action grant observation contains unsupported fields");
+    return { status: result.status };
+  }
+  if (result.status === "grant-unavailable" || result.status === "unavailable") {
+    if (typeof result.code !== "string" || result.code.length === 0) fault("Unavailable action grant observation requires a code");
+    return { status: result.status, code: result.code };
+  }
+  fault("Action grant observation returned an unknown status");
 }
 function validateSnapshot(snapshot: AuthorizationSnapshot, query: SourceQuery<unknown>): void {
   try {
@@ -590,8 +686,8 @@ export function createAuthorizer<
 >(config: {
   readonly policy: RiskRegistration<Levels>;
   readonly bindContext: (context: Context) => ContextBinding;
-  readonly actions: Actions & { readonly [Key in keyof Actions]: CheckedAction<NoInfer<Context>, NoInfer<Levels[number]>, Actions[Key]> };
-  readonly routes?: Routes & { readonly [Key in keyof Routes]: CheckedAction<NoInfer<Context>, NoInfer<Levels[number]>, Routes[Key]> };
+  readonly actions: Actions & { readonly [Key in keyof Actions]: CheckedAction<NoInfer<Context>, NoInfer<Levels[number]>, Actions[Key], Key & string> };
+  readonly routes?: Routes & { readonly [Key in keyof Routes]: CheckedAction<NoInfer<Context>, NoInfer<Levels[number]>, Routes[Key], Key & string> };
   readonly clock?: () => number;
 }): Authorizer<Context, Actions> {
   const root = recordCopy(config, ["policy", "bindContext", "actions", "routes", "clock"], "Authorizer configuration");
@@ -625,7 +721,7 @@ export function createAuthorizer<
 
   const validateDefinition = (key: string, value: unknown, isRoute: boolean): ActionConfig<Context, Levels[number]> => {
     if (isRoute ? !isRoutePattern(key) : !isConcreteAction(key)) fault("Action or route key is malformed");
-    const definition = recordCopy(value, ["source", "recognitionRequirements", "policy", "guards", "condition"], "Action definition");
+    const definition = recordCopy(value, ["source", "recognitionRequirements", "policy", "guards", "condition", "grant"], "Action definition");
     const sourcePlan = recordCopy(definition.source, ["contributions", "recognitionDomains", "resolve"], "Evidence plan");
     if (typeof sourcePlan.resolve !== "function") fault("Action source must be an evidence plan");
     const resolvePlan = sourcePlan.resolve as EvidencePlan<Context>["resolve"];
@@ -678,11 +774,29 @@ export function createAuthorizer<
       if (typeof checked.validate !== "function" || typeof checked.test !== "function") fault("Resource condition needs validate and test functions");
       condition = { validate: checked.validate as (value: unknown) => value is unknown, test: checked.test as ResourceCondition<Context, unknown>["test"] };
     }
+    let grant: ActionGrantRule<Context, string, unknown> | undefined;
+    if (Object.prototype.hasOwnProperty.call(definition, "grant")) {
+      if (definition.grant === undefined) fault("Action grant rule cannot be undefined");
+      if (isRoute || Object.prototype.hasOwnProperty.call(definition, "condition")) {
+        fault("Exact-action grant rules require one joint observation and cannot use a separate condition or route");
+      }
+      const checked = recordCopy(definition.grant, ["action", "validate", "observe"], "Action grant rule");
+      if (checked.action !== key || !isConcreteAction(key)) fault("Action grant rule must match its exact registry key");
+      if (typeof checked.validate !== "function" || typeof checked.observe !== "function") {
+        fault("Action grant rule needs validate and observe functions");
+      }
+      grant = {
+        action: key,
+        validate: checked.validate as (value: unknown) => value is unknown,
+        observe: checked.observe as ActionGrantRule<Context, string, unknown>["observe"],
+      };
+    }
     const isolated = {
       source: isolatedPlan,
       recognitionRequirements: [...requirements],
       ...(guards === undefined ? {} : { guards: [...guards] }),
       ...(condition === undefined ? {} : { condition }),
+      ...(grant === undefined ? {} : { grant }),
       ...(definition.policy === undefined ? {} : { policy: cloneData(definition.policy, "Action policy") }),
     };
     return isolated as unknown as ActionConfig<Context, Levels[number]>;
@@ -743,7 +857,10 @@ export function createAuthorizer<
         const cancelled = (): boolean => signal?.aborted === true;
         if (cancelled()) return { outcome: "indeterminate", code: "cancelled" };
         const condition = definition.condition as ResourceCondition<Context, unknown> | null | undefined;
-        if (condition !== undefined && condition !== null) {
+        const grant = definition.grant;
+        if (grant !== undefined) {
+          if (!hasResource || grant.validate(resource) !== true) fault("A valid resource is required for this action");
+        } else if (condition !== undefined && condition !== null) {
           if (!hasResource || condition.validate(resource) !== true) fault("A valid resource is required for this action");
         } else if (hasResource) fault("This action does not accept a resource");
         const startedAt = sampleClock();
@@ -814,6 +931,50 @@ export function createAuthorizer<
         } as never);
         const initialDecision = evaluateAt(evaluatedAt);
         if (result.selected.some((receipt) => !accepted(receipt.evidence, receipt.requirements, evaluatedAt))) return { outcome: "indeterminate", code: "assurance-unmet" };
+        if (grant !== undefined) {
+          if (initialDecision.outcome === "deny" && initialDecision.code !== "no-applicable-grant") return initialDecision;
+          let rawObservation: unknown;
+          try {
+            rawObservation = await grant.observe(Object.freeze({
+              action,
+              context: boundContext,
+              resource,
+              ...(signal === undefined ? {} : { signal }),
+            }));
+          } catch (error) {
+            if (cancelled()) return { outcome: "indeterminate", code: "cancelled" };
+            throw error;
+          }
+          const observation = readGrantObservation(rawObservation);
+          if (cancelled()) return { outcome: "indeterminate", code: "cancelled" };
+          const finalAt = sampleClock();
+          if (cancelled()) return { outcome: "indeterminate", code: "cancelled" };
+          if (guardDeadlines.some((deadline) => finalAt >= deadline)) return { outcome: "indeterminate", code: "guard-expired" };
+          if (result.selected.some((receipt) => !accepted(receipt.evidence, receipt.requirements, finalAt))) {
+            return { outcome: "indeterminate", code: "assurance-unmet" };
+          }
+          const currentDecision = evaluateAt(finalAt);
+          if (currentDecision.outcome === "deny" && currentDecision.code === "explicit-deny") return currentDecision;
+          if (observation.status === "deny") return { outcome: "deny", code: "condition-denied" };
+          if (observation.status === "unavailable") return { outcome: "indeterminate", code: "condition-unavailable" };
+          if (observation.status === "grant-unavailable") {
+            return currentDecision.outcome === "allow"
+              ? currentDecision
+              : { outcome: "indeterminate", code: "grant-unavailable" };
+          }
+          if (observation.status === "no-match" || currentDecision.outcome === "allow") return currentDecision;
+          if (!grantCandidateFitsBudget(result.selected, action, base.scope)) {
+            return { outcome: "indeterminate", code: "grant-unavailable" };
+          }
+          const candidateSnapshot = {
+            facts: [...facts, { permission: action, effect: "grant" as const, scope: base.scope }],
+            knownActions,
+          };
+          return evaluate({
+            action, snapshot: candidateSnapshot, at: finalAt, scope: base.scope, policy: policyCopy as never,
+            ...(definition.policy === undefined ? {} : { actionPolicy: definition.policy }),
+          } as never);
+        }
         if (initialDecision.outcome !== "allow" || condition === undefined || condition === null) return initialDecision;
         let rawCondition: unknown;
         try {
