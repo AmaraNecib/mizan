@@ -427,7 +427,9 @@ describe("exact-action joint grant observations", () => {
     const exact = create(textSource(0), () => { exactObservations += 1; return confirmed("match"); });
     await expect(exact.forContext(context).decide("files.edit", { id: "file-1" }))
       .resolves.toMatchObject({ outcome: "allow", code: "granted" });
-    expect(exactObservations).toBe(1);
+    await expect(exact.forContext(context).decide("files.edit", { id: "file-1" }))
+      .resolves.toMatchObject({ outcome: "allow", code: "granted" });
+    expect(exactObservations).toBe(2);
     let overObservations = 0;
     const over = create(textSource(1), () => { overObservations += 1; return confirmed("match"); });
     await expect(over.forContext(context).decide("files.edit", { id: "file-1" }))
@@ -435,13 +437,32 @@ describe("exact-action joint grant observations", () => {
     expect(overObservations).toBe(1);
   });
 
-  it("charges a candidate against the exact combined fact budget", async () => {
+  it("charges a candidate against the exact combined fact budget across receipts", async () => {
     const makeFacts = (count: number) => Array.from({ length: count }, () => ({ permission: "other.action", effect: "grant" as const }));
-    const exact = create(sourceFor({ knownActions: ["files.edit"], facts: makeFacts(9_999) }), () => confirmed("match"));
+    const aggregate = (count: number, observe: () => Observation) => createAuthorizer({
+      policy,
+      bindContext: (value: Context) => ({ subjectId: value.userId, partitionKey: value.tenantId, scope: { tenant: value.tenantId } }),
+      actions: {
+        "files.edit": {
+          source: all({
+            permissions: accept(sourceFor({ knownActions: ["files.edit"], facts: makeFacts(Math.floor(count / 2)) }, "permissions"), requirements),
+            restrictions: accept(sourceFor({ knownActions: ["files.edit"], facts: makeFacts(count - Math.floor(count / 2)) }, "restrictions"), requirements),
+          }),
+          recognitionRequirements: ["catalog"],
+          grant: forAction<Context>().action("files.edit", isFile).observe(observe),
+        },
+      },
+      clock: () => 1_000,
+    });
+    let exactObservations = 0;
+    const exact = aggregate(9_999, () => { exactObservations += 1; return confirmed("match"); });
     await expect(exact.forContext(context).decide("files.edit", { id: "file-1" }))
       .resolves.toMatchObject({ outcome: "allow", code: "granted" });
-    const over = create(sourceFor({ knownActions: ["files.edit"], facts: makeFacts(10_000) }), () => confirmed("match"));
+    expect(exactObservations).toBe(1);
+    let overObservations = 0;
+    const over = aggregate(10_000, () => { overObservations += 1; return confirmed("match"); });
     await expect(over.forContext(context).decide("files.edit", { id: "file-1" }))
       .resolves.toEqual({ outcome: "indeterminate", code: "grant-unavailable" });
+    expect(overObservations).toBe(1);
   });
 });

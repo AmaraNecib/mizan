@@ -227,25 +227,23 @@ type SnapshotBudget = { entries: number; text: number; facts: number; knownActio
 function snapshotBudget(): SnapshotBudget {
   return { entries: 100_000, text: 1_000_000, facts: 10_000, knownActions: 10_000 };
 }
+// Tie remaining counters to one validated result; grant callbacks never receive the snapshot.
+const remainingBudgetByResolution = new WeakMap<object, Readonly<SnapshotBudget>>();
 function spendSnapshotBudget(budget: SnapshotBudget | undefined, kind: keyof SnapshotBudget, amount: number): void {
   if (!budget) return;
   if (amount > budget[kind]) fault(`Source snapshot exceeds the maximum ${kind} budget`);
   budget[kind] -= amount;
 }
 function grantCandidateFitsBudget(
-  receipts: readonly Receipt[],
+  resolution: Extract<PlanResolution, { status: "complete" }>,
   action: string,
   scope: Scope,
 ): boolean {
-  const budget = snapshotBudget();
+  // This is the authorizer-wide selected-receipt budget; plan-level checks remain separate.
+  const remaining = remainingBudgetByResolution.get(resolution);
+  if (!remaining) fault("Validated evidence budget is missing for this resolution");
+  const budget: SnapshotBudget = { ...remaining };
   try {
-    for (const receipt of receipts) {
-      const snapshot = receipt.evidence.snapshot;
-      spendSnapshotBudget(budget, "facts", snapshot.facts.length);
-      spendSnapshotBudget(budget, "knownActions", snapshot.knownActions.length);
-      cloneData(snapshot.facts, "Source facts", 0, new WeakSet(), budget);
-      cloneData(snapshot.knownActions, "Source knownActions", 0, new WeakSet(), budget);
-    }
     spendSnapshotBudget(budget, "facts", 1);
     spendSnapshotBudget(budget, "entries", 1);
     cloneData({ permission: action, effect: "grant", scope }, "Grant candidate", 0, new WeakSet(), budget);
@@ -579,7 +577,9 @@ function validatePlanResolution(value: unknown, plan: EvidencePlan<unknown>, que
   if (actualOrder.some((contribution, index) => contribution !== plan.contributions[index])) {
     receipts.sort((left, right) => plan.contributions.indexOf(left.evidence.contribution) - plan.contributions.indexOf(right.evidence.contribution));
   }
-  return { status: "complete", selected: receipts };
+  const complete: Extract<PlanResolution, { status: "complete" }> = { status: "complete", selected: receipts };
+  remainingBudgetByResolution.set(complete, Object.freeze({ ...budget }));
+  return complete;
 }
 function validateCompleteOutcome(value: unknown, source: Pick<Source<unknown>, "contribution" | "recognitionDomains">, expected: Binding, budget = snapshotBudget()): Extract<SourceOutcome, { status: "complete" }> {
   const record = recordCopy(value, ["status", "binding", "contribution", "recognitionDomains", "snapshot", "assurance"], "Source outcome");
@@ -1128,7 +1128,7 @@ export function createAuthorizer<
               : { outcome: "indeterminate", code: "grant-unavailable" };
           }
           if (observation.status === "no-match" || currentDecision.outcome === "allow") return currentDecision;
-          if (!grantCandidateFitsBudget(result.selected, action, base.scope)) {
+          if (!grantCandidateFitsBudget(result, action, base.scope)) {
             return { outcome: "indeterminate", code: "grant-unavailable" };
           }
           const candidateSnapshot = {
