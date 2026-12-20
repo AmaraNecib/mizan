@@ -1067,8 +1067,8 @@ export function createAuthorizer<
         const knownActions = result.selected.flatMap((receipt) => receipt.evidence.snapshot.knownActions);
         if (exact) knownActions.push(action);
         const snapshot = { facts, knownActions };
-        const evaluateAt = (at: number): CoreDecision => evaluate({
-          action, snapshot, at, scope: base.scope, policy: policyCopy as never,
+        const evaluateAt = (at: number, selectedSnapshot = snapshot): CoreDecision => evaluate({
+          action, snapshot: selectedSnapshot, at, scope: base.scope, policy: policyCopy as never,
           ...(definition.policy === undefined ? {} : { actionPolicy: definition.policy }),
         } as never);
         const initialDecision = evaluateAt(evaluatedAt);
@@ -1135,10 +1135,7 @@ export function createAuthorizer<
             facts: [...facts, { permission: action, effect: "grant" as const, scope: base.scope }],
             knownActions,
           };
-          return evaluate({
-            action, snapshot: candidateSnapshot, at: finalAt, scope: base.scope, policy: policyCopy as never,
-            ...(definition.policy === undefined ? {} : { actionPolicy: definition.policy }),
-          } as never);
+          return evaluateAt(finalAt, candidateSnapshot);
         }
         if (initialDecision.outcome !== "allow" || condition === undefined || condition === null) return initialDecision;
         let rawCondition: unknown;
