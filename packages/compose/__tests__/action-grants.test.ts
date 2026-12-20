@@ -1,5 +1,15 @@
 import { describe, expect, it } from "bun:test";
-import { accept, AuthorizationFault, createAuthorizer, forAction, type Guard, type Source } from "@mizan/compose";
+import {
+  accept,
+  all,
+  AuthorizationFault,
+  createAuthorizer,
+  forAction,
+  type ActionGrantConfirmation,
+  type ActionGrantObservation,
+  type ActionGrantQuery,
+  type Source,
+} from "@mizan/compose";
 
 const context = { userId: "owner-a", tenantId: "tenant-a" };
 const policy = { riskLevels: ["low"] } as const;
@@ -8,9 +18,13 @@ type File = { readonly id: string };
 type Context = typeof context;
 const isFile = (value: unknown): value is File => typeof value === "object" && value !== null && "id" in value;
 
-function sourceFor(snapshot: { readonly knownActions: readonly string[]; readonly facts: readonly { readonly permission: string; readonly effect: "grant" | "deny" }[] }): Source<Context> {
+function sourceFor(
+  snapshot: { readonly knownActions: readonly string[]; readonly facts: readonly { readonly permission: string; readonly effect: "grant" | "deny"; readonly scope?: Readonly<Record<string, string>>; readonly startsAt?: number }[] },
+  contribution = "permissions",
+  dataAsOf = 1_000,
+): Source<Context> {
   return {
-    contribution: "permissions",
+    contribution,
     recognitionDomains: ["catalog"],
     resolve: (query) => ({
       status: "complete",
@@ -20,24 +34,21 @@ function sourceFor(snapshot: { readonly knownActions: readonly string[]; readonl
         action: query.action,
         scope: { tenant: query.context.tenantId },
       },
-      contribution: "permissions",
+      contribution,
       recognitionDomains: ["catalog"],
       snapshot,
-      assurance: { consistency: "current", dataAsOf: 1_000 },
+      assurance: { consistency: "current", dataAsOf },
     }),
   };
 }
-type Observation =
-  | { readonly status: "match" }
-  | { readonly status: "no-match" }
-  | { readonly status: "deny" }
-  | { readonly status: "grant-unavailable"; readonly code: string }
-  | { readonly status: "unavailable"; readonly code: string };
-type ObservationQuery = { readonly action: "files.edit"; readonly context: Context; readonly resource: File };
+type Observation = ActionGrantObservation<Context, "files.edit", File>;
+type ObservationQuery = ActionGrantQuery<Context, "files.edit", File>;
+function confirmed(status: "match" | "no-match" = "match", result: ActionGrantConfirmation = { status: "confirmed" }): Observation {
+  return { status, confirmCurrent: () => result };
+}
 function create(
   source: Source<Context>,
   observe: (query: ObservationQuery) => Observation | PromiseLike<Observation>,
-  guards: readonly Guard<Context>[] = [],
   clock: () => number = () => 1_000,
 ) {
   const plan = accept(source, requirements);
@@ -45,7 +56,7 @@ function create(
   return createAuthorizer({
     policy,
     bindContext: (value: Context) => ({ subjectId: value.userId, partitionKey: value.tenantId, scope: { tenant: value.tenantId } }),
-    actions: { "files.edit": { source: plan, recognitionRequirements: ["catalog"], guards, grant: rule } },
+    actions: { "files.edit": { source: plan, recognitionRequirements: ["catalog"], grant: rule } },
     clock,
   });
 }
@@ -57,7 +68,7 @@ describe("exact-action joint grant observations", () => {
     let observations = 0;
     const authorize = create(sourceFor({ knownActions: ["files.edit"], facts: [] }), ({ context: current, resource }) => {
       observations += 1;
-      return owner === current.userId && !frozen && resource.id === "file-1" ? { status: "match" as const } : { status: "no-match" as const };
+      return owner === current.userId && !frozen && resource.id === "file-1" ? confirmed("match") : confirmed("no-match");
     });
     const result = await authorize.forContext(context).decide("files.edit", { id: "file-1" });
     expect(result).toMatchObject({ outcome: "allow", code: "granted" });
@@ -68,7 +79,54 @@ describe("exact-action joint grant observations", () => {
     expect(observations).toBe(2);
   });
 
-  it("runs the joint observation once after guards and required evidence", async () => {
+  it("binds confirmation to this frozen request, resource, and selected receipt", async () => {
+    const resource = { id: "file-1" };
+    let confirmations = 0;
+    let previousIdentity: object | undefined;
+    const authorize = create(sourceFor({ knownActions: ["files.edit"], facts: [] }), ({ confirmation, resource: observedResource }) => ({
+      status: "match",
+      confirmCurrent: (binding) => {
+        confirmations += 1;
+        expect(Object.isFrozen(binding)).toBe(true);
+        expect(binding).toBe(confirmation);
+        expect(binding.request.action).toBe("files.edit");
+        expect(binding.resource).toBe(observedResource);
+        expect(Object.isFrozen(observedResource)).toBe(true);
+        expect((observedResource as File).id).toBe(resource.id);
+        expect(binding.receipts.length).toBe(1);
+        expect(binding.receipts[0]?.contribution).toBe("permissions");
+        expect(Object.isFrozen(binding.receipts[0]?.identity)).toBe(true);
+        if (previousIdentity) expect(binding.receipts[0]?.identity !== previousIdentity).toBe(true);
+        previousIdentity = binding.receipts[0]?.identity;
+        return { status: "confirmed" };
+      },
+    }));
+    await expect(authorize.forContext(context).decide("files.edit", resource)).resolves.toMatchObject({ outcome: "allow" });
+    await expect(authorize.forContext(context).decide("files.edit", resource)).resolves.toMatchObject({ outcome: "allow" });
+    expect(confirmations).toBe(2);
+  });
+
+  it("freezes a bounded resource copy before evidence can yield", async () => {
+    const resource = { id: "file-1" };
+    const base = sourceFor({ knownActions: ["files.edit"], facts: [] });
+    const source: Source<Context> = {
+      ...base,
+      resolve: (query) => {
+        resource.id = "file-2";
+        return base.resolve(query);
+      },
+    };
+    let observedId = "";
+    const authorize = create(source, ({ resource: observedResource }) => {
+      observedId = observedResource.id;
+      return confirmed("match");
+    });
+    await expect(authorize.forContext(context).decide("files.edit", resource)).resolves.toMatchObject({ outcome: "allow" });
+    expect(resource.id).toBe("file-2");
+    expect(observedId).toBe("file-1");
+  });
+
+  it("runs the joint observation after evidence, with no separate guard await", async () => {
     const order: string[] = [];
     const base = sourceFor({ knownActions: ["files.edit"], facts: [] });
     const source: Source<Context> = {
@@ -78,20 +136,25 @@ describe("exact-action joint grant observations", () => {
         return base.resolve(query);
       },
     };
-    const guard: Guard<Context> = () => {
-      order.push("guard");
-      return { status: "pass" };
-    };
     let observations = 0;
+    let confirmations = 0;
     const authorize = create(source, async () => {
       observations += 1;
-      order.push("joint-observation");
-      return { status: "match" };
-    }, [guard]);
+      order.push("observe");
+      return {
+        status: "match",
+        confirmCurrent: () => {
+          confirmations += 1;
+          order.push("confirm");
+          return { status: "confirmed" };
+        },
+      };
+    });
     await expect(authorize.forContext(context).decide("files.edit", { id: "file-1" }))
       .resolves.toMatchObject({ outcome: "allow" });
-    expect(order).toEqual(["guard", "evidence", "guard", "joint-observation"]);
+    expect(order).toEqual(["evidence", "observe", "confirm"]);
     expect(observations).toBe(1);
+    expect(confirmations).toBe(1);
   });
 
   it("rejects an owner from stale acquisition data when the final observation sees a transfer", async () => {
@@ -107,7 +170,7 @@ describe("exact-action joint grant observations", () => {
     let observations = 0;
     const authorize = create(transferDuringEvidence, ({ context: current }) => {
       observations += 1;
-      return owner === current.userId ? { status: "match" as const } : { status: "no-match" as const };
+      return owner === current.userId ? confirmed("match") : confirmed("no-match");
     });
     await expect(authorize.forContext(context).decide("files.edit", { id: "file-1" }))
       .resolves.toMatchObject({ outcome: "deny", code: "no-applicable-grant" });
@@ -121,7 +184,7 @@ describe("exact-action joint grant observations", () => {
     let observations = 0;
     const authorize = create(sourceFor({ knownActions: ["files.edit"], facts: [] }), ({ context: current }) => {
       observations += 1;
-      return frozen && current.userId === "owner-a" ? { status: "deny" as const } : { status: "match" as const };
+      return frozen && current.userId === "owner-a" ? { status: "deny" } : confirmed("match");
     });
     await expect(authorize.forContext(context).decide("files.edit", { id: "file-1" }))
       .resolves.toEqual({ outcome: "deny", code: "condition-denied" });
@@ -131,9 +194,31 @@ describe("exact-action joint grant observations", () => {
     expect(observations).toBe(2);
   });
 
+  it("re-evaluates retained denials at the latest time after confirmation", async () => {
+    let now = 1_000;
+    const order: string[] = [];
+    const authorize = create(sourceFor({
+      knownActions: ["files.edit"],
+      facts: [{ permission: "files.edit", effect: "deny", startsAt: 1_001 }],
+    }), () => {
+      order.push("observe");
+      return {
+        status: "match",
+        confirmCurrent: () => {
+          order.push("confirm");
+          now = 1_001;
+          return { status: "confirmed" };
+        },
+      };
+    }, () => now);
+    await expect(authorize.forContext(context).decide("files.edit", { id: "file-1" }))
+      .resolves.toEqual({ outcome: "deny", code: "explicit-deny" });
+    expect(order).toEqual(["observe", "confirm"]);
+  });
+
   it("rejects mismatched registry keys and malformed callback outcomes", async () => {
     const plan = accept(sourceFor({ knownActions: ["files.edit"], facts: [] }), requirements);
-    const rule = forAction<Context>().action("files.edit", isFile).observe(() => ({ status: "match" as const }));
+    const rule = forAction<Context>().action("files.edit", isFile).observe(() => confirmed("match"));
     expect(() => createAuthorizer({
       policy,
       bindContext: (value: Context) => ({ subjectId: value.userId, partitionKey: value.tenantId, scope: { tenant: value.tenantId } }),
@@ -146,13 +231,43 @@ describe("exact-action joint grant observations", () => {
     } as never)).toThrow(AuthorizationFault);
     const malformed = create(sourceFor({ knownActions: ["files.edit"], facts: [] }), () => ({ status: "pass" } as unknown as Observation));
     await expect(malformed.forContext(context).decide("files.edit", { id: "file-1" })).rejects.toBeInstanceOf(AuthorizationFault);
+    const missingConfirmation = create(sourceFor({ knownActions: ["files.edit"], facts: [] }), () => ({ status: "match" } as unknown as Observation));
+    await expect(missingConfirmation.forContext(context).decide("files.edit", { id: "file-1" })).rejects.toBeInstanceOf(AuthorizationFault);
+    const asyncConfirmation = create(sourceFor({ knownActions: ["files.edit"], facts: [] }), () => ({
+      status: "match", confirmCurrent: async () => ({ status: "confirmed" }),
+    } as unknown as Observation));
+    await expect(asyncConfirmation.forContext(context).decide("files.edit", { id: "file-1" })).rejects.toBeInstanceOf(AuthorizationFault);
+  });
+
+  it("rejects standalone and inherited guards on grant actions", () => {
+    const plan = accept(sourceFor({ knownActions: ["files.edit"], facts: [] }), requirements);
+    const rule = forAction<Context>().action("files.edit", isFile).observe(() => confirmed("match"));
+    const bindContext = (value: Context) => ({ subjectId: value.userId, partitionKey: value.tenantId, scope: { tenant: value.tenantId } });
+    const standalone = {
+      policy, bindContext,
+      actions: { "files.edit": { source: plan, recognitionRequirements: ["catalog"], guards: [() => ({ status: "pass" as const })], grant: rule } },
+    };
+    expect(() => createAuthorizer(standalone as never)).toThrow(AuthorizationFault);
+    const inherited = {
+      policy, bindContext,
+      actions: { "files.edit": { source: plan, recognitionRequirements: ["catalog"], grant: rule } },
+      routes: { "files.*": { source: plan, recognitionRequirements: ["catalog"], guards: [() => ({ status: "pass" as const })] } },
+    };
+    expect(() => createAuthorizer(inherited as never)).toThrow(AuthorizationFault);
+    const inheritedWithExplicitEmpty = {
+      policy, bindContext,
+      actions: { "files.edit": { source: plan, recognitionRequirements: ["catalog"], guards: [], grant: rule } },
+      routes: { "files.*": { source: plan, recognitionRequirements: ["catalog"], guards: [() => ({ status: "pass" as const })] } },
+    };
+    expect(() => createAuthorizer(inheritedWithExplicitEmpty as never))
+      .toThrow("Exact-action grant rules cannot inherit standalone guards");
   });
 
   it("keeps explicit denials authoritative without invoking the observation", async () => {
     let observations = 0;
     const authorize = create(sourceFor({
       knownActions: ["files.edit"], facts: [{ permission: "files.edit", effect: "deny" }],
-    }), () => { observations += 1; return { status: "match" as const }; });
+    }), () => { observations += 1; return confirmed("match"); });
     await expect(authorize.forContext(context).decide("files.edit", { id: "file-1" }))
       .resolves.toEqual({ outcome: "deny", code: "explicit-deny" });
     expect(observations).toBe(0);
@@ -169,22 +284,44 @@ describe("exact-action joint grant observations", () => {
     const unavailableSource: Source<Context> = {
       contribution: "permissions", recognitionDomains: ["catalog"], resolve: () => ({ status: "unavailable", code: "offline" }),
     };
-    const unavailable = create(unavailableSource, () => { observations += 1; return { status: "match" as const }; });
+    const unavailable = create(unavailableSource, () => { observations += 1; return confirmed("match"); });
     await expect(unavailable.forContext(context).decide("files.edit", { id: "file-1" }))
       .resolves.toEqual({ outcome: "indeterminate", code: "evidence-unavailable" });
     expect(observations).toBe(1);
   });
 
+  it("does not preserve an independent grant when synchronous confirmation loses shared state", async () => {
+    const independent = sourceFor({ knownActions: ["files.edit"], facts: [{ permission: "files.edit", effect: "grant" }] });
+    const lostConfirmation = create(independent, () => ({
+      status: "no-match",
+      confirmCurrent: () => ({ status: "shared-unavailable", code: "freeze-version-changed" }),
+    } as unknown as Observation));
+    await expect(lostConfirmation.forContext(context).decide("files.edit", { id: "file-1" }))
+      .resolves.toEqual({ outcome: "indeterminate", code: "condition-unavailable" });
+  });
+
   it("preserves an independent grant only when the joint observation confirms shared restrictions", async () => {
     const independent = sourceFor({ knownActions: ["files.edit"], facts: [{ permission: "files.edit", effect: "grant" }] });
-    const optionalUnavailable = create(independent, () => ({ status: "grant-unavailable", code: "owner-read-offline" }));
+    const optionalUnavailable = create(independent, () => ({
+      status: "grant-unavailable", code: "owner-read-offline", confirmCurrent: () => ({ status: "confirmed" }),
+    }));
     await expect(optionalUnavailable.forContext(context).decide("files.edit", { id: "file-1" }))
       .resolves.toMatchObject({ outcome: "allow", code: "granted" });
     const restrictionUnavailable = create(independent, () => ({ status: "unavailable", code: "freeze-read-offline" }));
     await expect(restrictionUnavailable.forContext(context).decide("files.edit", { id: "file-1" }))
       .resolves.toEqual({ outcome: "indeterminate", code: "condition-unavailable" });
+    const optionalConfirmationUnavailable = create(independent, () => confirmed("match", {
+      status: "grant-unavailable", code: "owner-confirmation-offline",
+    }));
+    await expect(optionalConfirmationUnavailable.forContext(context).decide("files.edit", { id: "file-1" }))
+      .resolves.toMatchObject({ outcome: "allow", code: "granted" });
+    const requiredEvidenceUnavailable = create(independent, () => confirmed("match", {
+      status: "evidence-unavailable", code: "denial-evidence-offline",
+    }));
+    await expect(requiredEvidenceUnavailable.forContext(context).decide("files.edit", { id: "file-1" }))
+      .resolves.toEqual({ outcome: "indeterminate", code: "evidence-unavailable" });
     const noIndependentGrant = create(sourceFor({ knownActions: ["files.edit"], facts: [] }), () => ({
-      status: "grant-unavailable", code: "owner-read-offline",
+      status: "grant-unavailable", code: "owner-read-offline", confirmCurrent: () => ({ status: "confirmed" }),
     }));
     await expect(noIndependentGrant.forContext(context).decide("files.edit", { id: "file-1" }))
       .resolves.toEqual({ outcome: "indeterminate", code: "grant-unavailable" });
@@ -202,25 +339,17 @@ describe("exact-action joint grant observations", () => {
           grant: forAction<Context>().action("files.edit", isFile).observe(async () => {
             observations += 1;
             now = 1_001;
-            return { status: "match" };
+            return confirmed("match");
           }),
         },
       }, clock: () => now,
     });
     await expect(expiring.forContext(context).decide("files.edit", { id: "file-1" }))
       .resolves.toEqual({ outcome: "indeterminate", code: "assurance-unmet" });
-    let guardTime = 1_000;
-    const retainedGuard = () => ({ status: "pass" as const, validUntil: 1_001 });
-    const guardExpiry = create(sourceFor({ knownActions: ["files.edit"], facts: [] }), () => {
-      guardTime = 1_001;
-      return { status: "match" };
-    }, [retainedGuard], () => guardTime);
-    await expect(guardExpiry.forContext(context).decide("files.edit", { id: "file-1" }))
-      .resolves.toEqual({ outcome: "indeterminate", code: "guard-expired" });
     let aborted = false;
     const cancellation = create(sourceFor({ knownActions: ["files.edit"], facts: [] }), () => {
       aborted = true;
-      return { status: "match" };
+      return confirmed("match");
     });
     const signal = { get aborted() { return aborted; } };
     await expect(cancellation.forContext(context, { signal }).decide("files.edit", { id: "file-1" }))
@@ -228,12 +357,90 @@ describe("exact-action joint grant observations", () => {
     expect(observations).toBe(1);
   });
 
-  it("charges a candidate against the exact combined fact budget", async () => {
-    const makeFacts = (count: number) => Array.from({ length: count }, () => ({ permission: "other.action", effect: "grant" as const }));
-    const exact = create(sourceFor({ knownActions: ["files.edit"], facts: makeFacts(9_999) }), () => ({ status: "match" }));
+  it("retains each receipt's original age limit through confirmation", async () => {
+    let now = 1_000;
+    let confirmations = 0;
+    const plan = all({
+      permissions: accept(sourceFor({ knownActions: ["files.edit"], facts: [] }, "permissions", 990), {
+        consistency: "current", maxAgeMs: 10,
+      }),
+      restrictions: accept(sourceFor({ knownActions: ["files.edit"], facts: [] }, "restrictions", 950), {
+        consistency: "current", maxAgeMs: 100,
+      }),
+    });
+    const authorize = createAuthorizer({
+      policy,
+      bindContext: (value: Context) => ({ subjectId: value.userId, partitionKey: value.tenantId, scope: { tenant: value.tenantId } }),
+      actions: {
+        "files.edit": {
+          source: plan,
+          recognitionRequirements: ["catalog"],
+          grant: forAction<Context>().action("files.edit", isFile).observe(() => ({
+            status: "match",
+            confirmCurrent: () => {
+              confirmations += 1;
+              now = 1_001;
+              return { status: "confirmed" };
+            },
+          })),
+        },
+      },
+      clock: () => now,
+    });
+    await expect(authorize.forContext(context).decide("files.edit", { id: "file-1" }))
+      .resolves.toEqual({ outcome: "indeterminate", code: "assurance-unmet" });
+    expect(confirmations).toBe(1);
+  });
+
+  for (const extraDimension of [0, 1] as const) {
+    it(`charges the grant candidate at ${extraDimension === 0 ? "exact entry-budget fit" : "one entry over budget"}`, async () => {
+      const facts = Array.from({ length: 100 }, (_, index) => {
+        const dimensionCount = index < 9 ? 10_000 : index === 9 ? 9_684 + extraDimension : 0;
+        const scope = Object.fromEntries(Array.from({ length: dimensionCount }, (_, dimension) => [`d${dimension}`, "x"]));
+        return {
+          permission: "other.action",
+          effect: "grant" as const,
+          ...(dimensionCount === 0 ? {} : { scope }),
+        };
+      });
+      let observations = 0;
+      const authorization = create(sourceFor({ knownActions: ["files.edit"], facts }), () => {
+        observations += 1;
+        return confirmed("match");
+      });
+      const decision = await authorization.forContext(context).decide("files.edit", { id: "file-1" });
+      if (extraDimension === 0) {
+        expect(decision).toMatchObject({ outcome: "allow", code: "granted" });
+      } else {
+        expect(decision).toEqual({ outcome: "indeterminate", code: "grant-unavailable" });
+      }
+      expect(observations).toBe(1);
+    });
+  }
+
+  it("charges only the candidate against exact text-budget fit and one-over", async () => {
+    const textSource = (extraCharacter: 0 | 1) => sourceFor({
+      knownActions: ["files.edit"],
+      facts: [{ permission: "x".repeat(999_919 + extraCharacter), effect: "grant" }],
+    });
+    let exactObservations = 0;
+    const exact = create(textSource(0), () => { exactObservations += 1; return confirmed("match"); });
     await expect(exact.forContext(context).decide("files.edit", { id: "file-1" }))
       .resolves.toMatchObject({ outcome: "allow", code: "granted" });
-    const over = create(sourceFor({ knownActions: ["files.edit"], facts: makeFacts(10_000) }), () => ({ status: "match" }));
+    expect(exactObservations).toBe(1);
+    let overObservations = 0;
+    const over = create(textSource(1), () => { overObservations += 1; return confirmed("match"); });
+    await expect(over.forContext(context).decide("files.edit", { id: "file-1" }))
+      .resolves.toEqual({ outcome: "indeterminate", code: "grant-unavailable" });
+    expect(overObservations).toBe(1);
+  });
+
+  it("charges a candidate against the exact combined fact budget", async () => {
+    const makeFacts = (count: number) => Array.from({ length: count }, () => ({ permission: "other.action", effect: "grant" as const }));
+    const exact = create(sourceFor({ knownActions: ["files.edit"], facts: makeFacts(9_999) }), () => confirmed("match"));
+    await expect(exact.forContext(context).decide("files.edit", { id: "file-1" }))
+      .resolves.toMatchObject({ outcome: "allow", code: "granted" });
+    const over = create(sourceFor({ knownActions: ["files.edit"], facts: makeFacts(10_000) }), () => confirmed("match"));
     await expect(over.forContext(context).decide("files.edit", { id: "file-1" }))
       .resolves.toEqual({ outcome: "indeterminate", code: "grant-unavailable" });
   });

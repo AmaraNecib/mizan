@@ -18,10 +18,16 @@ const source = {
     assurance: { consistency: "current", dataAsOf: 1_000 },
   }),
 };
-const rule = forAction().action("files.edit", validate).observe(({ context: requestContext, resource }) => {
+const rule = forAction().action("files.edit", validate).observe(({ confirmation, context: requestContext, resource }) => {
   observations += 1;
   if (frozen) return { status: "deny" };
-  return owner === requestContext.userId && resource.id === "file-1" ? { status: "match" } : { status: "no-match" };
+  const status = owner === requestContext.userId && resource.id === "file-1" ? "match" : "no-match";
+  return {
+    status,
+    confirmCurrent: (binding) => binding === confirmation
+      ? { status: "confirmed" }
+      : { status: "shared-unavailable", code: "request-binding-mismatch" },
+  };
 });
 const authorizer = createAuthorizer({
   policy: { riskLevels: ["low"] },

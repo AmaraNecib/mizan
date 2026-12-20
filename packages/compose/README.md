@@ -90,14 +90,24 @@ import { forAction } from "@mizan/compose";
 
 const editRule = forAction<RequestContext>()
   .action("files.edit", isFileReference)
-  .observe(async ({ action, context, resource, signal }) => {
+  .observe(async ({ action, context, resource, signal, confirmation }) => {
     const current = await fileStore.observeEditAuthorization({
       action, fileId: resource.id, userId: context.userId, signal,
     });
     if (current.status === "unavailable") return { status: "unavailable", code: current.code } as const;
     if (current.frozen) return { status: "deny" } as const;
-    if (current.ownerReadUnavailable) return { status: "grant-unavailable", code: "owner-read-unavailable" } as const;
-    return current.ownerId === context.userId ? { status: "match" } as const : { status: "no-match" } as const;
+    const observation = current.ownerReadUnavailable
+      ? { status: "grant-unavailable" as const, code: "owner-read-unavailable" }
+      : current.ownerId === context.userId ? { status: "match" as const } : { status: "no-match" as const };
+    return {
+      ...observation,
+      confirmCurrent(binding) {
+        if (binding !== confirmation || !current.protectionProof.covers(binding)) {
+          return { status: "shared-unavailable", code: "protection-proof-invalid" } as const;
+        }
+        return { status: "confirmed" } as const;
+      },
+    };
   });
 
 const authorizer = createAuthorizer({
@@ -111,11 +121,13 @@ const authorizer = createAuthorizer({
 });
 ```
 
-`match` and `no-match` confirm the shared restrictions passed. `deny` means a shared restriction failed. `unavailable` means a required shared or denial-bearing observation could not be confirmed. `grant-unavailable` means the host confirmed shared restrictions but could not resolve this optional grant input. It can preserve an independent core grant; without one, the decision is indeterminate. A malformed result throws `AuthorizationFault`.
+`match` and `no-match` both require a `confirmCurrent` function. Mizan calls it synchronously with a frozen request envelope, a bounded deep-frozen copy of the resource, and opaque identities for the actual selected receipts. Grant resources must be supported plain data within Compose's snapshot limits; unsupported or oversized values throw `AuthorizationFault`. It must attest this exact observation without I/O; a missing function, malformed result, or Promise is a contract fault. Return `confirmed`, `shared-unavailable`, `evidence-unavailable`, or `grant-unavailable`. `deny` is terminal and needs no confirmation. `unavailable` means the required shared observation could not be established. Initial `grant-unavailable` still needs confirmation of shared restrictions.
 
-Mizan calls this callback once, after required evidence and guards. It accepts no separate `condition` with a grant rule. The host callback owns the joint observation contract, including current ownership and freeze state. If required denial-bearing evidence must be consistent with the observation, the host contract must protect both reads. Compose does not infer that consistency from independent `current` claims. Mizan does not own a transaction and does not make the later protected write atomic with `allow`. A later host await or write is outside the observation; the host must enforce its own concurrency boundary.
+The confirmation is a host trust claim, not a Mizan-verified database lock. The host must arrange for `protectionProof.covers(binding)` to be a synchronous check of a protected observation; it must not issue a second query or retry. Bind its proof to the selected receipts as well as the frozen request. Confirmation cannot turn an earlier `no-match` into a match or add a grant when the optional grant read was unavailable. `grant-unavailable` can preserve only an independent grant that the canonical evaluator already allows, and only when the shared state is confirmed.
 
-Mizan adds a matching candidate grant only when the canonical evaluator found no applicable grant. It passes the combined snapshot, including that candidate, through the core evaluator, so explicit denials still win. It does not widen recognized actions or scopes. After the callback returns, Mizan rechecks cancellation, the original receipt acceptance limits, guard deadlines, and the latest clock sample. If the candidate exceeds an existing snapshot budget, Mizan returns `grant-unavailable`; it never removes evidence or raises a limit. Grant rules are exact-action only and cannot be attached to routes or combined with legacy `condition` callbacks.
+Mizan calls the async observation once, after required evidence. It rejects a grant action that has standalone guards, including guards inherited from a matching route: a separate guard callback could not share the same protection boundary. Put mandatory restrictions into the joint host observation. It also accepts no separate `condition` with a grant rule. If required denial-bearing evidence must be consistent with the observation, the host contract must protect both reads. Compose does not infer that consistency from independent `current` claims. Mizan does not own a transaction and does not make the later protected write atomic with `allow`. A later host await or write is outside the observation; the host must enforce its own concurrency boundary.
+
+Mizan adds a matching candidate grant only when the canonical evaluator found no applicable grant. It passes the combined snapshot, including that candidate, through the core evaluator, so explicit denials still win. It does not widen recognized actions or scopes. After synchronous confirmation, Mizan rechecks cancellation, the original receipt acceptance limits, and the latest clock sample. Standalone guard deadlines do not apply because those configurations are rejected. If the candidate exceeds an existing snapshot budget, Mizan returns `grant-unavailable`; it never removes evidence or raises a limit. Grant rules are exact-action only and cannot be attached to routes or combined with legacy `condition` callbacks.
 
 ## Fallback and required contributors
 

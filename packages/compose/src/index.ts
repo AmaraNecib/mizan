@@ -70,23 +70,47 @@ export type IndeterminateCode = "evidence-unavailable" | "evidence-incomplete" |
 export type Decision = CoreDecision
   | { readonly outcome: "deny"; readonly code: "unrouted-action" | "guard-denied" | "condition-denied" }
   | { readonly outcome: "indeterminate"; readonly code: IndeterminateCode };
-export type ActionGrantObservation =
-  | { readonly status: "match" }
-  | { readonly status: "no-match" }
-  | { readonly status: "deny" }
-  | { readonly status: "grant-unavailable"; readonly code: string }
-  | { readonly status: "unavailable"; readonly code: string };
+export type ActionGrantConfirmation =
+  | { readonly status: "confirmed" }
+  | { readonly status: "shared-unavailable"; readonly code: string }
+  | { readonly status: "evidence-unavailable"; readonly code: string }
+  | { readonly status: "grant-unavailable"; readonly code: string };
+export type ActionGrantReceiptIdentity = {
+  /** Opaque token bound by Mizan to one selected receipt for this decision. */
+  readonly identity: object;
+  readonly contribution: string;
+  readonly binding: Binding;
+  readonly consistency: "snapshot" | "current";
+  readonly dataAsOf: number;
+  readonly revision?: string;
+};
+export type ActionGrantConfirmationBinding<Context, Action extends string, Resource> = {
+  readonly request: SourceQuery<Context>;
+  readonly action: Action;
+  readonly context: Context;
+  readonly resource: Resource;
+  readonly receipts: readonly ActionGrantReceiptIdentity[];
+};
 export type ActionGrantQuery<Context, Action extends string, Resource> = {
   readonly action: Action;
   readonly context: Context;
   readonly resource: Resource;
   readonly signal?: CancellationSignal;
+  readonly confirmation: ActionGrantConfirmationBinding<Context, Action, Resource>;
 };
+type CurrentConfirmation<Context, Action extends string, Resource> = (
+  binding: ActionGrantConfirmationBinding<Context, Action, Resource>,
+) => ActionGrantConfirmation;
+export type ActionGrantObservation<Context = unknown, Action extends string = string, Resource = unknown> =
+  | { readonly status: "match" | "no-match"; readonly confirmCurrent: CurrentConfirmation<Context, Action, Resource> }
+  | { readonly status: "deny" }
+  | { readonly status: "unavailable"; readonly code: string }
+  | { readonly status: "grant-unavailable"; readonly code: string; readonly confirmCurrent: CurrentConfirmation<Context, Action, Resource> };
 export type ActionGrantRule<Context, Action extends string, Resource> = {
   readonly action: Action;
   readonly validate: (value: unknown) => value is Resource;
-  /** One host-protected observation of both grant attributes and shared restrictions. */
-  readonly observe: (query: ActionGrantQuery<Context, Action, Resource>) => Awaitable<ActionGrantObservation>;
+  /** One host-protected observation of grant attributes and shared restrictions. */
+  readonly observe: (query: ActionGrantQuery<Context, Action, Resource>) => Awaitable<ActionGrantObservation<Context, Action, Resource>>;
 };
 type IsUnion<Value, Whole = Value> = Value extends Whole ? [Whole] extends [Value] ? false : true : never;
 type InvalidExactAction = "" | "*" | `${string}*${string}` | `.${string}` | `${string}.` | `${string}..${string}`
@@ -97,7 +121,7 @@ type ExactAction<Action extends string> = string extends Action ? never
     : Action extends InvalidExactAction ? never : Action;
 type ActionGrantBuilder<Context, Action extends string, Resource> = {
   readonly observe: (
-    callback: (query: ActionGrantQuery<Context, Action, Resource>) => Awaitable<ActionGrantObservation>,
+    callback: (query: ActionGrantQuery<Context, Action, Resource>) => Awaitable<ActionGrantObservation<Context, Action, Resource>>,
   ) => ActionGrantRule<Context, Action, Resource>;
 };
 export function forAction<Context>() {
@@ -121,7 +145,8 @@ type ActionBase<Context, Risk extends string> = {
 export type ActionDefinition<Context, Risk extends string, Resource = never> = ActionBase<Context, Risk> & (
   [Resource] extends [never] ? { readonly condition?: null } : { readonly condition: ResourceCondition<Context, Resource> }
 );
-export type GrantActionDefinition<Context, Risk extends string, Action extends string, Resource> = ActionBase<Context, Risk> & {
+export type GrantActionDefinition<Context, Risk extends string, Action extends string, Resource> = Omit<ActionBase<Context, Risk>, "guards"> & {
+  readonly guards?: readonly [];
   readonly grant: ActionGrantRule<Context, Action, Resource>;
   readonly condition?: never;
 };
@@ -139,7 +164,7 @@ type CheckedAction<Context, Risk extends string, Definition, Key extends string>
   & GrantKeyMatches<Definition, Key>
   & (Definition extends { readonly grant: infer Grant }
     ? Grant extends ActionGrantRule<Context, Key, ResourceOf<Definition>>
-      ? { readonly grant: Grant; readonly condition?: never }
+      ? { readonly grant: Grant; readonly condition?: never; readonly guards?: readonly [] }
       : never
     : [ResourceOf<Definition>] extends [never]
       ? { readonly condition?: null }
@@ -170,6 +195,7 @@ type ActionConfig<Context, Risk extends string> = {
 };
 
 class ComposeContractFault extends AuthorizationFault {}
+const grantReceiptIdentityOwners = new WeakMap<object, Receipt>();
 function fault(message: string): never {
   throw new ComposeContractFault(message);
 }
@@ -330,6 +356,59 @@ function copyBinding(value: unknown, label: string): ContextBinding {
   }
   return { subjectId: record.subjectId, partitionKey: record.partitionKey, scope: copyScope(record.scope, `${label}.scope`) };
 }
+function freezeGrantResource<Resource>(value: Resource): Resource {
+  const copy = cloneData(value, "Grant resource", 0, new WeakSet(), snapshotBudget());
+  const freeze = (current: unknown): unknown => {
+    if (Array.isArray(current)) {
+      current.forEach(freeze);
+      return Object.freeze(current);
+    }
+    if (isRecord(current)) {
+      for (const child of Object.values(current)) freeze(child);
+      return Object.freeze(current);
+    }
+    return current;
+  };
+  return freeze(copy) as Resource;
+}
+function grantConfirmationBinding<Context, Action extends string, Resource>(
+  request: SourceQuery<Context>,
+  resource: Resource,
+  selected: readonly Receipt[],
+): ActionGrantConfirmationBinding<Context, Action, Resource> {
+  const receipts = selected.map((receipt): ActionGrantReceiptIdentity => {
+    const identity = Object.freeze(Object.create(null)) as object;
+    grantReceiptIdentityOwners.set(identity, receipt);
+    const evidence = receipt.evidence;
+    const binding: Binding = Object.freeze({
+      ...evidence.binding,
+      scope: freezeGrantResource(evidence.binding.scope),
+    });
+    const assurance = Object.freeze({ ...evidence.assurance });
+    return Object.freeze({
+      identity,
+      contribution: evidence.contribution,
+      binding,
+      consistency: assurance.consistency,
+      dataAsOf: assurance.dataAsOf,
+      ...(assurance.revision === undefined ? {} : { revision: assurance.revision }),
+    });
+  });
+  return Object.freeze({
+    request,
+    action: request.action as Action,
+    context: request.context,
+    resource,
+    receipts: Object.freeze(receipts),
+  });
+}
+function confirmationUsesSelectedReceipts<Context, Action extends string, Resource>(
+  binding: ActionGrantConfirmationBinding<Context, Action, Resource>,
+  selected: readonly Receipt[],
+): boolean {
+  return binding.receipts.length === selected.length
+    && binding.receipts.every((receipt, index) => grantReceiptIdentityOwners.get(receipt.identity) === selected[index]);
+}
 function sameScope(left: Scope, right: Scope): boolean {
   const leftKeys = Reflect.ownKeys(left);
   const rightKeys = Reflect.ownKeys(right);
@@ -363,17 +442,68 @@ function dataStatus(value: unknown, label: string): unknown {
   if (!descriptor || !("value" in descriptor)) fault(`${label} status must be an own data property`);
   return descriptor.value;
 }
-function readGrantObservation(value: unknown): ActionGrantObservation {
-  const result = recordCopy(value, ["status", "code"], "Action grant observation");
-  if (result.status === "match" || result.status === "no-match" || result.status === "deny") {
-    if (Reflect.ownKeys(result).length !== 1) fault("Action grant observation contains unsupported fields");
-    return { status: result.status };
+function readGrantObservation<Context, Action extends string, Resource>(
+  value: unknown,
+): ActionGrantObservation<Context, Action, Resource> {
+  const result = recordCopy(value, ["status", "code", "confirmCurrent"], "Action grant observation");
+  if (result.status === "match" || result.status === "no-match") {
+    if (Reflect.ownKeys(result).length !== 2 || typeof result.confirmCurrent !== "function") {
+      fault("A grant match or non-match requires a synchronous confirmCurrent function");
+    }
+    return { status: result.status, confirmCurrent: result.confirmCurrent as CurrentConfirmation<Context, Action, Resource> };
   }
-  if (result.status === "grant-unavailable" || result.status === "unavailable") {
-    if (typeof result.code !== "string" || result.code.length === 0) fault("Unavailable action grant observation requires a code");
-    return { status: result.status, code: result.code };
+  if (result.status === "deny") {
+    if (Reflect.ownKeys(result).length !== 1) fault("Denied action grant observation contains unsupported fields");
+    return { status: "deny" };
+  }
+  if (result.status === "unavailable") {
+    if (Reflect.ownKeys(result).length !== 2 || typeof result.code !== "string" || result.code.length === 0) {
+      fault("Unavailable shared observation requires a code and no extra fields");
+    }
+    return { status: "unavailable", code: result.code };
+  }
+  if (result.status === "grant-unavailable") {
+    if (Reflect.ownKeys(result).length !== 3 || typeof result.code !== "string" || result.code.length === 0
+      || typeof result.confirmCurrent !== "function") {
+      fault("Unavailable optional grant input requires a code and confirmCurrent function");
+    }
+    return {
+      status: "grant-unavailable",
+      code: result.code,
+      confirmCurrent: result.confirmCurrent as CurrentConfirmation<Context, Action, Resource>,
+    };
   }
   fault("Action grant observation returned an unknown status");
+}
+function readGrantConfirmation(value: unknown): ActionGrantConfirmation {
+  if (value instanceof Promise) {
+    try {
+      void Promise.prototype.then.call(value, undefined, () => undefined);
+    } catch {
+      // The result is still rejected below as a synchronous-contract violation.
+    }
+    fault("Action grant confirmation must be synchronous");
+  }
+  try {
+    return readGrantConfirmationRecord(value);
+  } catch (error) {
+    if (error instanceof ComposeContractFault) throw error;
+    fault("Action grant confirmation is malformed");
+  }
+}
+function readGrantConfirmationRecord(value: unknown): ActionGrantConfirmation {
+  const result = recordCopy(value, ["status", "code"], "Action grant confirmation");
+  if (result.status === "confirmed") {
+    if (Reflect.ownKeys(result).length !== 1) fault("Confirmed grant observation contains unsupported fields");
+    return { status: "confirmed" };
+  }
+  if (result.status === "shared-unavailable" || result.status === "evidence-unavailable" || result.status === "grant-unavailable") {
+    if (Reflect.ownKeys(result).length !== 2 || typeof result.code !== "string" || result.code.length === 0) {
+      fault("Unavailable grant confirmation requires a code");
+    }
+    return { status: result.status, code: result.code };
+  }
+  fault("Action grant confirmation returned an unknown status");
 }
 function validateSnapshot(snapshot: AuthorizationSnapshot, query: SourceQuery<unknown>): void {
   try {
@@ -791,6 +921,9 @@ export function createAuthorizer<
         observe: checked.observe as ActionGrantRule<Context, string, unknown>["observe"],
       };
     }
+    if (grant !== undefined && (guards?.length ?? 0) > 0) {
+      fault("Exact-action grant rules cannot combine with standalone guards");
+    }
     const isolated = {
       source: isolatedPlan,
       recognitionRequirements: [...requirements],
@@ -805,6 +938,12 @@ export function createAuthorizer<
   for (const [key, value] of Object.entries(actions)) checkedActions.set(key, validateDefinition(key, value, false));
   const checkedRoutes = new Map<string, ActionConfig<Context, Levels[number]>>();
   for (const [key, value] of Object.entries(routes)) checkedRoutes.set(key, validateDefinition(key, value, true));
+  for (const [action, definition] of checkedActions) {
+    if (definition.grant === undefined) continue;
+    const guardedAncestor = [...checkedRoutes].some(([pattern, route]) =>
+      patternMatches(action, pattern) && (route.guards?.length ?? 0) > 0);
+    if (guardedAncestor) fault("Exact-action grant rules cannot inherit standalone guards");
+  }
   const representative = (pattern: string): string => pattern === "*" ? "__route_probe" : pattern.endsWith(".*") ? `${pattern.slice(0, -2)}.__route_probe` : pattern;
   const assertNoShadow = (key: string, selected: ActionConfig<Context, Levels[number]>): void => {
     const ancestors = [...checkedRoutes].filter(([pattern, definition]) =>
@@ -858,8 +997,11 @@ export function createAuthorizer<
         if (cancelled()) return { outcome: "indeterminate", code: "cancelled" };
         const condition = definition.condition as ResourceCondition<Context, unknown> | null | undefined;
         const grant = definition.grant;
+        let grantResource: unknown;
         if (grant !== undefined) {
-          if (!hasResource || grant.validate(resource) !== true) fault("A valid resource is required for this action");
+          if (!hasResource) fault("A valid resource is required for this action");
+          grantResource = freezeGrantResource(resource);
+          if (grant.validate(grantResource) !== true) fault("A valid resource is required for this action");
         } else if (condition !== undefined && condition !== null) {
           if (!hasResource || condition.validate(resource) !== true) fault("A valid resource is required for this action");
         } else if (hasResource) fault("This action does not accept a resource");
@@ -933,19 +1075,37 @@ export function createAuthorizer<
         if (result.selected.some((receipt) => !accepted(receipt.evidence, receipt.requirements, evaluatedAt))) return { outcome: "indeterminate", code: "assurance-unmet" };
         if (grant !== undefined) {
           if (initialDecision.outcome === "deny" && initialDecision.code !== "no-applicable-grant") return initialDecision;
+          const frozenResource = grantResource;
+          const confirmation = grantConfirmationBinding<Context, string, unknown>(query, frozenResource, result.selected);
           let rawObservation: unknown;
           try {
             rawObservation = await grant.observe(Object.freeze({
               action,
               context: boundContext,
-              resource,
+              resource: frozenResource,
+              confirmation,
               ...(signal === undefined ? {} : { signal }),
             }));
           } catch (error) {
             if (cancelled()) return { outcome: "indeterminate", code: "cancelled" };
             throw error;
           }
-          const observation = readGrantObservation(rawObservation);
+          const observation = readGrantObservation<Context, string, unknown>(rawObservation);
+          if (cancelled()) return { outcome: "indeterminate", code: "cancelled" };
+          if (observation.status === "deny") return { outcome: "deny", code: "condition-denied" };
+          if (observation.status === "unavailable") return { outcome: "indeterminate", code: "condition-unavailable" };
+          if (confirmation.request !== query || confirmation.action !== action || confirmation.context !== boundContext
+            || confirmation.resource !== frozenResource || !confirmationUsesSelectedReceipts(confirmation, result.selected)) {
+            fault("Action grant confirmation is not bound to this request and selected evidence");
+          }
+          let rawConfirmation: unknown;
+          try {
+            rawConfirmation = observation.confirmCurrent(confirmation);
+          } catch (error) {
+            if (cancelled()) return { outcome: "indeterminate", code: "cancelled" };
+            throw error;
+          }
+          const currentConfirmation = readGrantConfirmation(rawConfirmation);
           if (cancelled()) return { outcome: "indeterminate", code: "cancelled" };
           const finalAt = sampleClock();
           if (cancelled()) return { outcome: "indeterminate", code: "cancelled" };
@@ -955,8 +1115,13 @@ export function createAuthorizer<
           }
           const currentDecision = evaluateAt(finalAt);
           if (currentDecision.outcome === "deny" && currentDecision.code === "explicit-deny") return currentDecision;
-          if (observation.status === "deny") return { outcome: "deny", code: "condition-denied" };
-          if (observation.status === "unavailable") return { outcome: "indeterminate", code: "condition-unavailable" };
+          if (currentConfirmation.status === "shared-unavailable") return { outcome: "indeterminate", code: "condition-unavailable" };
+          if (currentConfirmation.status === "evidence-unavailable") return { outcome: "indeterminate", code: "evidence-unavailable" };
+          if (currentConfirmation.status === "grant-unavailable") {
+            return currentDecision.outcome === "allow"
+              ? currentDecision
+              : { outcome: "indeterminate", code: "grant-unavailable" };
+          }
           if (observation.status === "grant-unavailable") {
             return currentDecision.outcome === "allow"
               ? currentDecision

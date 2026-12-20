@@ -1,5 +1,11 @@
 import { accept, createAuthorizer, forAction, type ResourceCondition, type Source } from "@mizan/compose";
-import type { ActionGrantObservation, ActionGrantQuery, GrantActionDefinition } from "@mizan/compose";
+import type {
+  ActionGrantConfirmation,
+  ActionGrantConfirmationBinding,
+  ActionGrantObservation,
+  ActionGrantQuery,
+  GrantActionDefinition,
+} from "@mizan/compose";
 
 type Context = { readonly userId: string; readonly tenantId: string };
 type File = { readonly id: string; readonly ownerId: string };
@@ -12,21 +18,42 @@ const source: Source<Context> = {
   contribution: "permissions", recognitionDomains: [], resolve: () => ({ status: "miss" }),
 };
 const plan = accept(source, { consistency: "current", maxAgeMs: 0 });
+function confirmCurrent<C, A extends string, R>(binding: ActionGrantConfirmationBinding<C, A, R>): ActionGrantConfirmation {
+  void binding;
+  return { status: "confirmed" };
+}
 const policies = forAction<Context>();
 const editRule = policies.action("files.edit", isFile).observe(({ action, context, resource }) => {
   const exact: "files.edit" = action;
   const subject: string = context.userId;
   const owner: string = resource.ownerId;
-  return exact === "files.edit" && subject === owner ? { status: "match" } : { status: "no-match" };
+  return exact === "files.edit" && subject === owner
+    ? { status: "match", confirmCurrent }
+    : { status: "no-match", confirmCurrent };
 });
 const deleteRule = policies.action("folders.delete", isFolder).observe(({ resource }) =>
-  resource.folderKind === "folder" ? { status: "match" } : { status: "no-match" },
+  resource.folderKind === "folder"
+    ? { status: "match", confirmCurrent }
+    : { status: "no-match", confirmCurrent },
 );
 const widerRule = policies.action("files.read", isFile).observe((query: ActionGrantQuery<Context, "files.read", ResourceSupertype>) =>
-  query.resource.id.length > 0 ? { status: "match" } : { status: "no-match" },
+  query.resource.id.length > 0
+    ? { status: "match", confirmCurrent }
+    : { status: "no-match", confirmCurrent },
 );
-const unavailableObservation: ActionGrantObservation = { status: "grant-unavailable", code: "owner-read-offline" };
+const unavailableObservation: ActionGrantObservation = {
+  status: "grant-unavailable", code: "owner-read-offline", confirmCurrent,
+};
 void [widerRule, unavailableObservation];
+const standaloneGuard = () => ({ status: "pass" as const });
+createAuthorizer({
+  policy: { riskLevels: ["low"] },
+  bindContext: (context: Context) => ({ subjectId: context.userId, partitionKey: context.tenantId, scope: {} }),
+  actions: {
+    // @ts-expect-error nonempty guard lists are incompatible with the one-round grant contract
+    "files.edit": { source: plan, recognitionRequirements: [], grant: editRule, guards: [standaloneGuard] },
+  },
+});
 
 const registry = createAuthorizer({
   policy: { riskLevels: ["low"] },
@@ -54,11 +81,11 @@ const correlated: ["files.edit", File] | ["folders.delete", Folder] = Math.rando
 request.decide(...correlated);
 
 // @ts-expect-error grant callback cannot require a Folder-only resource property
-policies.action("files.edit", isFile).observe((query: ActionGrantQuery<Context, "files.edit", Folder>) => ({ status: "match" }));
+policies.action("files.edit", isFile).observe((query: ActionGrantQuery<Context, "files.edit", Folder>) => ({ status: "match", confirmCurrent }));
 // @ts-expect-error grant callback cannot require fields absent from the bound context
-policies.action("files.edit", isFile).observe((query: ActionGrantQuery<{ readonly accountId: string }, "files.edit", File>) => ({ status: "match" }));
+policies.action("files.edit", isFile).observe((query: ActionGrantQuery<{ readonly accountId: string }, "files.edit", File>) => ({ status: "match", confirmCurrent }));
 // @ts-expect-error grant callback must use the action bound by the exact-action builder
-policies.action("files.edit", isFile).observe((query: ActionGrantQuery<Context, "files.delete", File>) => ({ status: "match" }));
+policies.action("files.edit", isFile).observe((query: ActionGrantQuery<Context, "files.delete", File>) => ({ status: "match", confirmCurrent }));
 const broadAction: string = "files.edit";
 // @ts-expect-error broad keys are not exact actions
 policies.action(broadAction, isFile);
