@@ -1,5 +1,5 @@
 import { evaluate, type AuthorizationPolicy } from "@mizan/core";
-import { accept, createAuthorizer, type ResourceCondition, type Source } from "@mizan/compose";
+import { accept, createAuthorizer, forAction, type ResourceCondition, type Source } from "@mizan/compose";
 
 type Context = { readonly principalId: string };
 type Resource = { readonly recordId: string };
@@ -63,3 +63,29 @@ request.can("records:manage");
 request.decide("records:read", { recordId: "r-1" });
 // @ts-expect-error exact resource type is retained
 request.can("records:manage", { ownerId: "p-1" });
+
+const editGrant = forAction<Context>().action("records.edit", resourceCondition.validate).observe(({ action, resource }) => {
+  const exactAction: "records.edit" = action;
+  return {
+    status: exactAction === "records.edit" && resource.recordId === "r-1" ? "match" : "no-match",
+    confirmCurrent: () => ({ status: "confirmed" }),
+  };
+});
+const grantRequest = createAuthorizer({
+  policy: { riskLevels: ["low"] },
+  bindContext: (context: Context) => ({ subjectId: context.principalId, partitionKey: "consumer-fixture", scope: {} }),
+  actions: { "records.edit": { source: plan, recognitionRequirements: [], grant: editGrant } },
+}).forContext({ principalId: "p-1" });
+grantRequest.decide("records.edit", { recordId: "r-1" });
+// @ts-expect-error the grant action requires its validated resource
+grantRequest.decide("records.edit");
+// @ts-expect-error a different resource does not satisfy the installed declaration
+grantRequest.decide("records.edit", { ownerId: "p-1" });
+createAuthorizer({
+  policy: { riskLevels: ["low"] },
+  bindContext: (context: Context) => ({ subjectId: context.principalId, partitionKey: "consumer-fixture", scope: {} }),
+  actions: {
+    // @ts-expect-error a rule for records.edit cannot be registered under records.delete
+    "records.delete": { source: plan, recognitionRequirements: [], grant: editGrant },
+  },
+});
