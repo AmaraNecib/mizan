@@ -79,6 +79,32 @@ describe("exact-action joint grant observations", () => {
     expect(observations).toBe(2);
   });
 
+  it("grants only to the current owner who manages the file's own team", async () => {
+    const fileState = { ownerId: "owner-a", creatorId: "creator-c", teamId: "team-a" };
+    const managedTeams = new Map([
+      ["owner-a", "team-b"],
+      ["creator-c", "team-a"],
+    ]);
+    let observations = 0;
+    const authorize = create(sourceFor({ knownActions: ["files.edit"], facts: [] }), ({ context: actor, resource }) => {
+      observations += 1;
+      const ownsFile = resource.id === "file-1" && fileState.ownerId === actor.userId;
+      const managesFileTeam = managedTeams.get(actor.userId) === fileState.teamId;
+      return confirmed(ownsFile && managesFileTeam ? "match" : "no-match");
+    });
+    const file = { id: "file-1" };
+
+    await expect(authorize.forContext(context).decide("files.edit", file))
+      .resolves.toMatchObject({ outcome: "deny", code: "no-applicable-grant" });
+    await expect(authorize.forContext({ ...context, userId: fileState.creatorId }).decide("files.edit", file))
+      .resolves.toMatchObject({ outcome: "deny", code: "no-applicable-grant" });
+
+    managedTeams.set(context.userId, fileState.teamId);
+    await expect(authorize.forContext(context).decide("files.edit", file))
+      .resolves.toMatchObject({ outcome: "allow", code: "granted" });
+    expect(observations).toBe(3);
+  });
+
   it("binds confirmation to this frozen request, resource, and selected receipt", async () => {
     const resource = { id: "file-1" };
     let confirmations = 0;
