@@ -220,6 +220,27 @@ describe("exact-action joint grant observations", () => {
     expect(observations).toBe(2);
   });
 
+  it("honors a retained denial that activates while the observation is pending", async () => {
+    let now = 1_000;
+    let markStarted!: () => void;
+    let completeObservation!: (value: Observation) => void;
+    const started = new Promise<void>((resolve) => { markStarted = resolve; });
+    const observation = new Promise<Observation>((resolve) => { completeObservation = resolve; });
+    const authorize = create(sourceFor({
+      knownActions: ["files.edit"],
+      facts: [{ permission: "files.edit", effect: "deny", startsAt: 1_001 }],
+    }), () => {
+      markStarted();
+      return observation;
+    }, () => now);
+
+    const decision = authorize.forContext(context).decide("files.edit", { id: "file-1" });
+    await Promise.race([started, decision.then(() => { throw new Error("Decision completed before observation"); })]);
+    now = 1_001;
+    completeObservation(confirmed("match"));
+    await expect(decision).resolves.toEqual({ outcome: "deny", code: "explicit-deny" });
+  });
+
   it("re-evaluates retained denials at the latest time after confirmation", async () => {
     let now = 1_000;
     const order: string[] = [];
@@ -314,6 +335,16 @@ describe("exact-action joint grant observations", () => {
     await expect(unavailable.forContext(context).decide("files.edit", { id: "file-1" }))
       .resolves.toEqual({ outcome: "indeterminate", code: "evidence-unavailable" });
     expect(observations).toBe(1);
+  });
+
+  it("preserves an independent grant when the confirmed owner rule does not match", async () => {
+    const independent = sourceFor({
+      knownActions: ["files.edit"],
+      facts: [{ permission: "files.edit", effect: "grant" }],
+    });
+    const authorize = create(independent, () => confirmed("no-match"));
+    await expect(authorize.forContext(context).decide("files.edit", { id: "file-1" }))
+      .resolves.toMatchObject({ outcome: "allow", code: "granted" });
   });
 
   it("does not preserve an independent grant when synchronous confirmation loses shared state", async () => {
