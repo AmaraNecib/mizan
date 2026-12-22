@@ -81,6 +81,54 @@ TypeScript requires the resource on static `can` and `decide` calls. `decideDyna
 
 An exact action or more-specific route cannot omit a guard or resource condition declared by a matching broader route. Redeclare the requirement on the narrower definition, or use `condition: null` to state explicitly that its selected definition has no resource condition. `guards: []` is valid when the narrower definition explicitly declares no guards.
 
+## Exact-action joint grant observations
+
+Use `forAction` only when one host callback can observe both the grant attributes and every shared restriction for the selected resource:
+
+```ts
+import { forAction } from "@mizan/compose";
+
+const editRule = forAction<RequestContext>()
+  .action("files.edit", isFileReference)
+  .observe(async ({ action, context, resource, signal, confirmation }) => {
+    const current = await fileStore.observeEditAuthorization({
+      action, fileId: resource.id, userId: context.userId, signal,
+    });
+    if (current.status === "unavailable") return { status: "unavailable", code: current.code } as const;
+    if (current.frozen) return { status: "deny" } as const;
+    const observation = current.ownerReadUnavailable
+      ? { status: "grant-unavailable" as const, code: "owner-read-unavailable" }
+      : current.ownerId === context.userId ? { status: "match" as const } : { status: "no-match" as const };
+    return {
+      ...observation,
+      confirmCurrent(binding) {
+        if (binding !== confirmation || !current.protectionProof.covers(binding)) {
+          return { status: "shared-unavailable", code: "protection-proof-invalid" } as const;
+        }
+        return { status: "confirmed" } as const;
+      },
+    };
+  });
+
+const authorizer = createAuthorizer({
+  policy: { riskLevels: ["low"] },
+  bindContext: (context: RequestContext) => ({
+    subjectId: context.userId, partitionKey: context.tenantId, scope: { tenant: context.tenantId },
+  }),
+  actions: { "files.edit": {
+    source: plan, recognitionRequirements: ["catalog"], grant: editRule,
+  } },
+});
+```
+
+`match` and `no-match` both require a `confirmCurrent` function. Mizan calls it synchronously with a frozen request envelope, a bounded deep-frozen copy of the resource, and opaque identities for the actual selected receipts. Grant resources must be supported plain data within Compose's snapshot limits; unsupported or oversized values throw `AuthorizationFault`. It must attest this exact observation without I/O; a missing function, malformed result, or Promise is a contract fault. Return `confirmed`, `shared-unavailable`, `evidence-unavailable`, or `grant-unavailable`. `deny` is terminal and needs no confirmation. `unavailable` means the required shared observation could not be established. Initial `grant-unavailable` still needs confirmation of shared restrictions.
+
+The confirmation is a host trust claim, not a Mizan-verified database lock. The host must arrange for `protectionProof.covers(binding)` to be a synchronous check of a protected observation; it must not issue a second query or retry. Bind its proof to the selected receipts as well as the frozen request. Confirmation cannot turn an earlier `no-match` into a match or add a grant when the optional grant read was unavailable. `grant-unavailable` can preserve only an independent grant that the canonical evaluator already allows, and only when the shared state is confirmed.
+
+Mizan calls the async observation once, after required evidence. It rejects a grant action that has standalone guards, including guards inherited from a matching route: a separate guard callback could not share the same protection boundary. Put mandatory restrictions into the joint host observation. It also accepts no separate `condition` with a grant rule. If required denial-bearing evidence must be consistent with the observation, the host contract must protect both reads. Compose does not infer that consistency from independent `current` claims. Mizan does not own a transaction and does not make the later protected write atomic with `allow`. A later host await or write is outside the observation; the host must enforce its own concurrency boundary.
+
+Mizan adds a matching candidate grant only when the canonical evaluator found no applicable grant. It passes the combined snapshot, including that candidate, through the core evaluator, so explicit denials still win. It does not widen recognized actions or scopes. After synchronous confirmation, Mizan rechecks cancellation, the original receipt acceptance limits, and the latest clock sample. Standalone guard deadlines do not apply because those configurations are rejected. If the candidate exceeds an existing snapshot budget, Mizan returns `grant-unavailable`; it never removes evidence or raises a limit. Grant rules are exact-action only and cannot be attached to routes or combined with legacy `condition` callbacks.
+
 ## Fallback and required contributors
 
 `accept(source, requirements)` creates a one-contribution plan. `fallback([first, second], { onUnavailable: "continue" })` tries equivalent alternatives in order. Alternatives must declare identical contribution and recognition-domain sets. A `miss` means no answer was found; a complete empty snapshot is an answer and stops fallback. An unacceptable receipt may fall through. Unavailability stops by default; only explicit `onUnavailable: "continue"` permits trying another alternative. If no answer wins, unavailable outranks assurance-unmet, which outranks evidence-incomplete. Malformed data and unexpected exceptions always propagate.
@@ -102,7 +150,7 @@ Compose rejects oversized source snapshots with `AuthorizationFault`, including 
 | Combined UTF-16 code units in string values and object property names inside both arrays | 1,000,000 |
 | Nesting depth from each array root at depth zero | 64 |
 
-Repeated occurrences count separately, even when they reference the same object or string. Object property names count toward the text budget; numeric array index names do not. Circular data, accessors, holes, non-plain data and unsupported fields remain faults. Container entry budgets are checked before copying their children; the two root array lengths are checked before enumerating their keys. Exact static action recognition may append one key after these source limits.
+Repeated occurrences count separately, even when they reference the same object or string. Object property names count toward the text budget; numeric array index names do not. Circular data, accessors, holes, non-plain data and unsupported fields remain faults. Container entry budgets are checked before copying their children; the two root array lengths are checked before enumerating their keys. Exact static action recognition may append one key after these source limits. An exact-action grant candidate consumes the same fact, entry, and text budgets as any other fact.
 
 An `accept` plan copies source snapshot data, and the authorizer copies the selected evidence again because structural plan wrappers can change it. The authorizer does not deep-copy the entire receipt tree or deep-copy the validated snapshot a third time before core evaluation. Core still performs its own full input validation and normalization. Complete-empty evidence, binding checks and retained acceptance requirements are unchanged.
 
