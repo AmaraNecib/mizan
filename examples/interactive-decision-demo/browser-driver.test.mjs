@@ -596,6 +596,8 @@ test("a failed Browser.close still terminates the child and releases resources",
   const browser = { send: async () => { throw failure; }, close: () => calls.push("socket") };
   const child = { exitCode: null, kill: signal => calls.push(`kill:${signal}`), exited: Promise.resolve(1) };
   const server = { stop: () => calls.push("server") };
-  await expect(closeBrowser(browser, child, server, "profile", async path => calls.push(path), { timeoutMs: 5 })).rejects.toBe(failure);
+  await expect(closeBrowser(browser, child, server, "profile", async path => calls.push(path), {
+    timeoutMs: 5, timers: manualTimers(),
+  })).rejects.toBe(failure);
   expect(calls).toEqual(["socket", "server", "profile"]);
 });
