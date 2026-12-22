@@ -476,12 +476,13 @@ describe("exact-action joint grant observations", () => {
   for (const extraDimension of [0, 1] as const) {
     it(`charges the grant candidate at ${extraDimension === 0 ? "exact entry-budget fit" : "one entry over budget"}`, async () => {
       const scopeOf = (length: number) => Object.fromEntries(Array.from({ length }, (_, dimension) => [`d${dimension}`, "x"]));
-      const fullScope = scopeOf(10_000);
-      const remainingScope = scopeOf(9_684 + extraDimension);
+      const fullScope = scopeOf(1_000);
+      // 100 array entries, 300 fact fields, and one known action leave 99,594 scope entries at exact fit.
+      const remainingScope = scopeOf(594 + extraDimension);
       const facts = Array.from({ length: 100 }, (_, index) => ({
         permission: "other.action",
         effect: "grant" as const,
-        ...(index < 9 ? { scope: fullScope } : index === 9 ? { scope: remainingScope } : {}),
+        scope: index < 99 ? fullScope : remainingScope,
       }));
       let observations = 0;
       const authorization = createWithPlan(budgetPlan(sourceFor({ knownActions: ["files.edit"], facts })), () => {
