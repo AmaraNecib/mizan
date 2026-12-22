@@ -1113,7 +1113,8 @@ export function createAuthorizer<
           if (result.selected.some((receipt) => !accepted(receipt.evidence, receipt.requirements, finalAt))) {
             return { outcome: "indeterminate", code: "assurance-unmet" };
           }
-          const currentDecision = evaluateAt(finalAt);
+          // The retained inputs are unchanged; only a new clock sample can change this decision.
+          const currentDecision = finalAt === evaluatedAt ? initialDecision : evaluateAt(finalAt);
           if (currentDecision.outcome === "deny" && currentDecision.code === "explicit-deny") return currentDecision;
           if (currentConfirmation.status === "shared-unavailable") return { outcome: "indeterminate", code: "condition-unavailable" };
           if (currentConfirmation.status === "evidence-unavailable") return { outcome: "indeterminate", code: "evidence-unavailable" };

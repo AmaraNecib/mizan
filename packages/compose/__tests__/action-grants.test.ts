@@ -8,6 +8,7 @@ import {
   type ActionGrantConfirmation,
   type ActionGrantObservation,
   type ActionGrantQuery,
+  type EvidencePlan,
   type Source,
 } from "@mizan/compose";
 
@@ -51,7 +52,14 @@ function create(
   observe: (query: ObservationQuery) => Observation | PromiseLike<Observation>,
   clock: () => number = () => 1_000,
 ) {
-  const plan = accept(source, requirements);
+  return createWithPlan(accept(source, requirements), observe, clock);
+}
+
+function createWithPlan(
+  plan: EvidencePlan<Context>,
+  observe: (query: ObservationQuery) => Observation | PromiseLike<Observation>,
+  clock: () => number = () => 1_000,
+) {
   const rule = forAction<Context>().action("files.edit", isFile).observe(observe);
   return createAuthorizer({
     policy,
@@ -59,6 +67,22 @@ function create(
     actions: { "files.edit": { source: plan, recognitionRequirements: ["catalog"], grant: rule } },
     clock,
   });
+}
+
+function budgetPlan(...sources: readonly Source<Context>[]): EvidencePlan<Context> {
+  // Exercise the authorizer's budget, not the separate validation in plan combinators.
+  return {
+    contributions: sources.map((source) => source.contribution),
+    recognitionDomains: ["catalog"],
+    resolve: async (query) => ({
+      status: "complete",
+      selected: await Promise.all(sources.map(async (source) => {
+        const evidence = await source.resolve(query);
+        if (evidence.status !== "complete") throw new Error("Budget fixture requires complete evidence");
+        return { evidence, requirements };
+      })),
+    }),
+  };
 }
 
 describe("exact-action joint grant observations", () => {
@@ -451,17 +475,17 @@ describe("exact-action joint grant observations", () => {
 
   for (const extraDimension of [0, 1] as const) {
     it(`charges the grant candidate at ${extraDimension === 0 ? "exact entry-budget fit" : "one entry over budget"}`, async () => {
-      const facts = Array.from({ length: 100 }, (_, index) => {
-        const dimensionCount = index < 9 ? 10_000 : index === 9 ? 9_684 + extraDimension : 0;
-        const scope = Object.fromEntries(Array.from({ length: dimensionCount }, (_, dimension) => [`d${dimension}`, "x"]));
-        return {
-          permission: "other.action",
-          effect: "grant" as const,
-          ...(dimensionCount === 0 ? {} : { scope }),
-        };
-      });
+      const scopeOf = (length: number) => Object.fromEntries(Array.from({ length }, (_, dimension) => [`d${dimension}`, "x"]));
+      const fullScope = scopeOf(1_000);
+      // 100 array entries, 300 fact fields, and one known action leave 99,594 scope entries at exact fit.
+      const remainingScope = scopeOf(594 + extraDimension);
+      const facts = Array.from({ length: 100 }, (_, index) => ({
+        permission: "other.action",
+        effect: "grant" as const,
+        scope: index < 99 ? fullScope : remainingScope,
+      }));
       let observations = 0;
-      const authorization = create(sourceFor({ knownActions: ["files.edit"], facts }), () => {
+      const authorization = createWithPlan(budgetPlan(sourceFor({ knownActions: ["files.edit"], facts })), () => {
         observations += 1;
         return confirmed("match");
       });
@@ -496,21 +520,13 @@ describe("exact-action joint grant observations", () => {
 
   it("charges a candidate against the exact combined fact budget across receipts", async () => {
     const makeFacts = (count: number) => Array.from({ length: count }, () => ({ permission: "other.action", effect: "grant" as const }));
-    const aggregate = (count: number, observe: () => Observation) => createAuthorizer({
-      policy,
-      bindContext: (value: Context) => ({ subjectId: value.userId, partitionKey: value.tenantId, scope: { tenant: value.tenantId } }),
-      actions: {
-        "files.edit": {
-          source: all({
-            permissions: accept(sourceFor({ knownActions: ["files.edit"], facts: makeFacts(Math.floor(count / 2)) }, "permissions"), requirements),
-            restrictions: accept(sourceFor({ knownActions: ["files.edit"], facts: makeFacts(count - Math.floor(count / 2)) }, "restrictions"), requirements),
-          }),
-          recognitionRequirements: ["catalog"],
-          grant: forAction<Context>().action("files.edit", isFile).observe(observe),
-        },
-      },
-      clock: () => 1_000,
-    });
+    const aggregate = (count: number, observe: () => Observation) => {
+      const permissions = Math.floor(count / 2);
+      return createWithPlan(budgetPlan(
+        sourceFor({ knownActions: ["files.edit"], facts: makeFacts(permissions) }, "permissions"),
+        sourceFor({ knownActions: ["files.edit"], facts: makeFacts(count - permissions) }, "restrictions"),
+      ), observe);
+    };
     let exactObservations = 0;
     const exact = aggregate(9_999, () => { exactObservations += 1; return confirmed("match"); });
     await expect(exact.forContext(context).decide("files.edit", { id: "file-1" }))
