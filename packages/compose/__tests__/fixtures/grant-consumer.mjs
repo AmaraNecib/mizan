@@ -42,4 +42,4 @@ owner = "owner-b";
 assert.deepEqual(await request.decide("files.edit", { id: "file-1" }), { outcome: "deny", code: "no-applicable-grant" });
 frozen = true;
 assert.deepEqual(await request.decide("files.edit", { id: "file-1" }), { outcome: "deny", code: "condition-denied" });
-console.log("packed grant consumer passed: one joint observation, current ownership, shared freeze");
+console.log("workspace grant fixture passed (not part of installed packed-consumer runtime coverage): one joint observation, current ownership, shared freeze");

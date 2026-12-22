@@ -1,6 +1,7 @@
 import {
   accept,
   createAuthorizer,
+  forAction,
   type Source,
   type SourceOutcome,
   type SourceQuery,
@@ -45,6 +46,10 @@ function authorizerFor(facts: readonly Grant[], sourceOverride?: Source<HostCont
     clock: () => 1_000,
   });
 }
+
+type FileResource = { readonly id: string };
+const isFileResource = (value: unknown): value is FileResource =>
+  typeof value === "object" && value !== null && "id" in value && typeof value.id === "string";
 
 type ExactAction = typeof knownActions[number];
 type HostRequest = {
@@ -103,6 +108,42 @@ export async function run(): Promise<void> {
     { permission: "access:revoke", effect: "grant" },
   ]).forContext({ principalId: "principal-1" });
   assert(await allowedRequest.can("records:read"), "known exact colon key allows through compose");
+
+  let observations = 0;
+  let confirmations = 0;
+  let frozen = false;
+  const grantSource = accept(sourceFor([]), acceptance);
+  const grantRule = forAction<HostContext>().action("records:read", isFileResource).observe(({ confirmation, resource }) => {
+    observations += 1;
+    if (frozen) return { status: "deny" };
+    return {
+      status: resource.id === "file-1" ? "match" as const : "no-match" as const,
+      confirmCurrent: (candidate) => {
+        confirmations += 1;
+        return candidate === confirmation ? { status: "confirmed" as const } : { status: "shared-unavailable" as const, code: "wrong-confirmation" };
+      },
+    };
+  });
+  const grantAuthorizer = createAuthorizer({
+    policy: { riskLevels: ["low"] },
+    bindContext: (context: HostContext) => ({ ...binding, subjectId: context.principalId }),
+    actions: { "records:read": { source: grantSource, recognitionRequirements: [], grant: grantRule } },
+    clock: () => 1_000,
+  });
+  const granted = await grantAuthorizer.forContext({ principalId: "principal-1" }).decide("records:read", { id: "file-1" });
+  assert(granted.outcome === "allow" && granted.code === "granted", "packed grant observation allows a confirmed resource");
+  assert(Number(observations) === 1 && Number(confirmations) === 1, "packed grant uses one joint observation and one confirmation");
+  const deniedGrant = await grantAuthorizer.forContext({ principalId: "principal-1" }).decide("records:read", { id: "file-2" });
+  assert(deniedGrant.outcome === "deny" && deniedGrant.code === "no-applicable-grant", "packed grant rejects a non-matching resource");
+  assert(Number(observations) === 2 && Number(confirmations) === 2, "packed grant confirms each observed decision exactly once");
+  frozen = true;
+  const frozenGrant = await grantAuthorizer.forContext({ principalId: "principal-1" }).decide("records:read", { id: "file-1" });
+  assert(frozenGrant.outcome === "deny" && frozenGrant.code === "condition-denied", "packed grant cannot override a shared freeze");
+  assert(Number(observations) === 3 && Number(confirmations) === 2, "a shared denial needs no confirmation");
+  const noRule = authorizerFor([]).forContext({ principalId: "principal-1" });
+  const noRuleDecision = await noRule.decide("records:read");
+  assert(noRuleDecision.outcome === "deny" && noRuleDecision.code === "no-applicable-grant", "packed action without a grant rule remains denied");
+  assert(Number(observations) === 3 && Number(confirmations) === 2, "without opt-in, neither host callback runs");
 
   const deniedRequest = authorizerFor([
     { permission: "records:read", effect: "grant" },
