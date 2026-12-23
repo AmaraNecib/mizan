@@ -5,6 +5,7 @@ import type {
   ActionGrantObservation,
   ActionGrantQuery,
   GrantActionDefinition,
+  RouteDefinition,
 } from "@mizan/compose";
 
 type Context = { readonly userId: string; readonly tenantId: string };
@@ -67,6 +68,33 @@ const request = registry.forContext({ userId: "u1", tenantId: "t1" });
 const annotatedGrant: GrantActionDefinition<Context, "low", "files.edit", File> = {
   source: plan, recognitionRequirements: [], grant: editRule,
 };
+// @ts-expect-error a grant definition is not a route definition
+const annotatedRoute: RouteDefinition<Context, "low"> = annotatedGrant;
+void annotatedRoute;
+createAuthorizer<Context, readonly ["low"], {}>({
+  policy: { riskLevels: ["low"] }, bindContext: (context) => ({ subjectId: context.userId, partitionKey: context.tenantId, scope: {} }),
+  actions: {},
+  routes: {
+    // @ts-expect-error an explicitly typed registry also rejects route grants
+    "files.edit": { source: plan, recognitionRequirements: [], grant: editRule },
+  },
+});
+interface ExplicitRoutes {
+  readonly "files.*": RouteDefinition<Context, "low">;
+}
+const explicitRoutes: ExplicitRoutes = {
+  "files.*": { source: plan, recognitionRequirements: [] },
+};
+createAuthorizer<Context, readonly ["low"], {}, ExplicitRoutes>({
+  policy: { riskLevels: ["low"] }, bindContext: (context) => ({ subjectId: context.userId, partitionKey: context.tenantId, scope: {} }),
+  actions: {},
+  routes: explicitRoutes,
+});
+createAuthorizer({
+  policy: { riskLevels: ["low"] }, bindContext: (context: Context) => ({ subjectId: context.userId, partitionKey: context.tenantId, scope: {} }),
+  actions: {},
+  routes: explicitRoutes,
+});
 const importedRegistry = createAuthorizer({
   policy: { riskLevels: ["low"] },
   bindContext: (context: Context) => ({ subjectId: context.userId, partitionKey: context.tenantId, scope: {} }),
@@ -113,6 +141,14 @@ createAuthorizer({
   routes: {
     // @ts-expect-error wildcard registry key cannot match the exact grant action
     "files.*": { source: plan, recognitionRequirements: [], grant: editRule },
+  },
+});
+createAuthorizer({
+  policy: { riskLevels: ["low"] }, bindContext: (context: Context) => ({ subjectId: context.userId, partitionKey: context.tenantId, scope: {} }),
+  actions: {},
+  routes: {
+    // @ts-expect-error a matching grant key belongs in actions, not routes
+    "files.edit": { source: plan, recognitionRequirements: [], grant: editRule },
   },
 });
 // @ts-expect-error key/resource call tuples stay correlated

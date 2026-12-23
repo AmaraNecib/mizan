@@ -150,7 +150,8 @@ export type GrantActionDefinition<Context, Risk extends string, Action extends s
   readonly grant: ActionGrantRule<Context, Action, Resource>;
   readonly condition?: never;
 };
-export type RouteDefinition<Context, Risk extends string, Resource = never> = ActionDefinition<Context, Risk, Resource>;
+type WithoutGrant = { readonly grant?: never };
+export type RouteDefinition<Context, Risk extends string, Resource = never> = ActionDefinition<Context, Risk, Resource> & WithoutGrant;
 type ResourceOf<Definition> = Definition extends { readonly grant: { readonly validate: (value: unknown) => value is infer Resource } }
   ? Resource
   : Definition extends { readonly condition?: infer Condition }
@@ -812,12 +813,14 @@ export function createAuthorizer<
   Context,
   const Levels extends readonly string[],
   const Actions extends Record<string, unknown>,
-  const Routes extends Record<string, unknown> = {},
+  const Routes extends object = {},
 >(config: {
   readonly policy: RiskRegistration<Levels>;
   readonly bindContext: (context: Context) => ContextBinding;
   readonly actions: Actions & { readonly [Key in keyof Actions]: CheckedAction<NoInfer<Context>, NoInfer<Levels[number]>, Actions[Key], Key & string> };
-  readonly routes?: Routes & { readonly [Key in keyof Routes]: CheckedAction<NoInfer<Context>, NoInfer<Levels[number]>, Routes[Key], Key & string> };
+  readonly routes?: Routes
+    & (keyof Routes extends never ? Readonly<Record<string, ActionBase<NoInfer<Context>, NoInfer<Levels[number]>> & WithoutGrant & { readonly condition?: unknown }>> : unknown)
+    & { readonly [Key in keyof Routes]: CheckedAction<NoInfer<Context>, NoInfer<Levels[number]>, Routes[Key], Key & string> & WithoutGrant };
   readonly clock?: () => number;
 }): Authorizer<Context, Actions> {
   const root = recordCopy(config, ["policy", "bindContext", "actions", "routes", "clock"], "Authorizer configuration");
@@ -940,9 +943,13 @@ export function createAuthorizer<
   for (const [key, value] of Object.entries(routes)) checkedRoutes.set(key, validateDefinition(key, value, true));
   for (const [action, definition] of checkedActions) {
     if (definition.grant === undefined) continue;
-    const guardedAncestor = [...checkedRoutes].some(([pattern, route]) =>
-      patternMatches(action, pattern) && (route.guards?.length ?? 0) > 0);
-    if (guardedAncestor) fault("Exact-action grant rules cannot inherit standalone guards");
+    let overlapsResourceRoute = false;
+    for (const [pattern, route] of checkedRoutes) {
+      if (!patternMatches(action, pattern)) continue;
+      if ((route.guards?.length ?? 0) > 0) fault("Exact-action grant rules cannot inherit standalone guards");
+      if (route.condition !== undefined && route.condition !== null) overlapsResourceRoute = true;
+    }
+    if (overlapsResourceRoute) fault("Exact-action grant rules cannot overlap a route with a resource condition");
   }
   const representative = (pattern: string): string => pattern === "*" ? "__route_probe" : pattern.endsWith(".*") ? `${pattern.slice(0, -2)}.__route_probe` : pattern;
   const assertNoShadow = (key: string, selected: ActionConfig<Context, Levels[number]>): void => {
