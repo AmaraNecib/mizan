@@ -334,6 +334,26 @@ describe("exact-action joint grant observations", () => {
       .toThrow("Exact-action grant rules cannot inherit standalone guards");
   });
 
+  for (const order of ["condition only", "empty guards first", "empty guards last"] as const) {
+    it(`explains a grant action's overlap with a resource condition (${order})`, () => {
+      const plan = accept(sourceFor({ knownActions: ["files.edit"], facts: [] }), requirements);
+      const grant = forAction<Context>().action("files.edit", isFile).observe(() => confirmed("match"));
+      const route = { source: plan, recognitionRequirements: ["catalog"] };
+      const emptyGuards = order === "condition only" ? {} : { guards: [] };
+      const fallback = { ...route, ...emptyGuards };
+      const conditional = { ...fallback, condition: { validate: isFile, test: () => ({ status: "pass" as const }) } };
+      const routes = order === "empty guards last" ? { "files.*": conditional, "*": fallback }
+        : { "*": fallback, "files.*": conditional };
+
+      expect(() => createAuthorizer({
+        policy,
+        bindContext: (value: Context) => ({ subjectId: value.userId, partitionKey: value.tenantId, scope: { tenant: value.tenantId } }),
+        actions: { "files.edit": { ...route, grant } },
+        routes,
+      })).toThrow("Exact-action grant rules cannot overlap a route with a resource condition");
+    });
+  }
+
   it("keeps explicit denials authoritative without invoking the observation", async () => {
     let observations = 0;
     const authorize = create(sourceFor({
