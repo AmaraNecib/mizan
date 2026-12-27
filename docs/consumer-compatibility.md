@@ -8,9 +8,9 @@ Use `bun run verify:packed --skip-build` only after a successful build of the sa
 
 | Package | Entry points | Runtime dependency |
 | --- | --- | --- |
-| `@mizan/core` | Root evaluator and retained legacy API; `@mizan/core/normalization` | None |
+| `@mizan/core` | Root direct evaluator and inspection; `@mizan/core/normalization` | None |
 | `@mizan/compose` | Root authorizer, plans, guards and resource contracts | Core |
-| `@mizan/memory` | Retained `MemoryAdapter` and `useMemoryAdapter` | Core |
+| `@mizan/memory` | Principal-scoped `MemoryAdapter` source and mutation methods | Core |
 
 The packed export conditions select TypeScript source for `types` and `bun`, and built JavaScript for `import` and `default`. Both src and dist are intentionally included under the current package metadata. The runner records the actual archive listings and manifests rather than assuming `files` describes the archive. Bun rewrites the workspace dependency protocol in the packed compose/memory manifests. This proof covers Bun-produced tarballs, not an arbitrary npm packing/publication route.
 
@@ -22,7 +22,7 @@ The runner checks all export targets exist in each archive, rejects unresolved w
 
 1. The direct consumer exercises evaluator and normalization imports, recognized grants, explicit denial precedence, unknown-action denial, opaque exact colon keys and non-disclosing public projection.
 2. The composed consumer exercises the same decision rules through sources and an authorizer, typed exact-key request middleware and an administrative host wrapper.
-3. The legacy consumer installs core and memory, checks retained root exports and preserves the old `decision`/`reason` result contract. It does not claim old and new results are interchangeable.
+3. The memory consumer installs core, compose and memory. It checks principal isolation, role grants, direct denial precedence, unknown-action denial and mutation through the new authorizer. The type fixture also verifies removed core exports stay absent.
 
 The request host must authenticate identity, validate its incoming requests, supply complete trusted facts and enforce only explicit allow. A browser principal selector or a supplied user ID is not authentication. The administrative host owns persistence, grant/revoke operations, audit records and the consistency boundary between authorization and mutation. A single-threaded local fixture is not a distributed transaction or a production audit system. Keep an equivalent trusted host audit wrapper until a bounded library trace contract actually meets the application's audit requirements.
 
@@ -32,7 +32,7 @@ The machine-readable `.scratch/evidence/65/packed/report.json` records the exact
 
 | Target | What the runner establishes | What it does not establish |
 | --- | --- | --- |
-| Node.js | Installed ESM consumers and legacy adapter behavior on the recorded local Node version | Every version in the declared engine range |
+| Node.js | Installed ESM consumers, including the memory source through the new authorizer, on the recorded local Node version | Every version in the declared engine range |
 | Bun | Built fixture execution and source-condition execution from the same installed tarballs | Every Bun version, including a different CI pin |
 | Cloudflare Workers | Local workerd execution when already installed, without Node compatibility flags, with Node/Bun globals masked before package import | Deployed Workers behavior, account settings or production traffic |
 | Vercel Node.js | A Vercel-shaped handler invoked locally under the recorded Node version | Vercel platform/runtime execution or deployment |
@@ -56,16 +56,17 @@ The gallery serves only loopback at `http://127.0.0.1:3000`. All examples use re
 
 ## Compatibility decision for this implementation
 
-Retain old exports and adapters unchanged. The baseline inventory found active legacy consumers in `packages/memory/src/index.ts`, its integration tests, core's legacy tests and the root README quick start. Core's old matcher also treats `files.*` differently at the namespace root from the new evaluator. Migration is not an alias replacement. No call-site evidence justifies retirement here, and no owner retirement approval was supplied.
+The owner approved removing the unpublished legacy execution API and migrating all maintained callers. `createMizan`, `Mizan`, `PrincipalEvaluator`, old source/plan registration and the old `decision`/`reason` helpers are not supported entry points. Memory supplies facts through the new source contract and does not decide access.
 
-The old result shape remains `decision`/`reason`; the new shape is `outcome`/`code`. New composition uses async decisions and indeterminate outcomes, while direct evaluation is synchronous. Do not cast one contract into the other or remove restrictions while mapping source data. The legacy adapter is a reference, not a required core dependency. No export is removed or newly marked deprecated by this task.
+Permission-pattern behavior changed. The old `files.*` matcher also matched the bare `files` key; the new evaluator matches only descendants such as `files.read`. The new evaluator accepts exact keys, `*` and terminal dot namespaces. Colon strings such as `employees:read` are opaque exact keys. `employees:*` is not wildcard syntax. Do not mechanically translate old patterns or treat the new result shape (`outcome`/`code`) as equivalent to the old one.
+
+Access inspection still needs recurring schedule types that previously lived beside the legacy executor. Those types were extracted and remain available without retaining the old execution implementation.
 
 ## Owner decisions before release or retirement
 
 1. Select the release version, package set and npm channel. Separate core/compose packages do not silently revoke the documented core/memory fixed-version release policy. Checked-in `0.1.0` values are not publication approval.
-2. Approve a public compatibility/migration and eventual retirement policy after all relevant callers migrate. Continued legacy consumers currently block retirement.
-3. Choose which compiler/runtime versions receive release acceptance proof, including minimum-version checks. Local Node success is not Vercel certification.
-4. Decide whether a colon-domain wildcard codec or explicit new syntax is needed. Exact `employees:read` keys are opaque supported keys; `employees:*` is not supported wildcard syntax. No colon-wildcard adoption claim is made.
-5. Confirm the host audit wrapper and authorization/write transaction prerequisites for each adopting administrative application, plus any separately authorized deployed proof. The library and these fixtures do not supply those systems.
+2. Choose which compiler/runtime versions receive release acceptance proof, including minimum-version checks. Local Node success is not Vercel certification.
+3. Decide whether a colon-domain wildcard codec or explicit new syntax is needed. Exact `employees:read` keys are opaque supported keys; `employees:*` is not supported wildcard syntax.
+4. Confirm the host audit wrapper and authorization/write transaction prerequisites for each adopting administrative application, plus any separately authorized deployed proof. The library and these fixtures do not supply those systems.
 
 Publication, release tags, hosted CI/review acceptance and issue closure are outside this local implementation. No release, push, remote review comment, deployment or merge is performed by the runner.

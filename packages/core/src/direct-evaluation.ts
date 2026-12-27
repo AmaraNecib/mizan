@@ -326,7 +326,7 @@ function isActive(fact: NormalizedFact, at: number): boolean {
  * Active denials win over grants.
  * Records must be plain or null-prototype data objects; accessors are rejected.
  * Evaluate validated local copies, never caller array methods or repeated property reads.
- * Namespace patterns match descendants, unlike the legacy matchesPermission helper.
+ * Namespace patterns match descendants only, not the bare namespace key.
  */
 export function evaluate<const Levels extends readonly string[] = readonly DefaultRisk[]>(
   input: Omit<EvaluationInput<Levels[number]>, "policy"> & Registration<

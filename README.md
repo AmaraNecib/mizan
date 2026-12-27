@@ -10,7 +10,7 @@ This repository is the Mizan monorepo and the OpenAI Build Week project submissi
 
 Mizan's public API is still in development. Types, adapter contracts, and function signatures may change without a deprecation period. When a clearer or safer API replaces an earlier design, we update the examples and callers in this repository rather than maintaining both forms. If you integrate Mizan now, pin the revision you use and check the current examples before upgrading.
 
-This policy governs in-development revisions. It does not itself authorize breaking published releases or change runtime support, package release decisions, or the specific legacy-retirement prerequisites in [consumer compatibility](docs/consumer-compatibility.md).
+This policy governs in-development revisions. It does not authorize breaking published releases or change runtime support or package release decisions. The owner approved retiring the unpublished legacy API for this codebase; see [consumer compatibility](docs/consumer-compatibility.md).
 
 ## The problem
 
@@ -48,8 +48,8 @@ The current v0.1 foundation includes:
 - recurring weekly and date-specific schedules;
 - named sources and source plans;
 - a runtime-neutral source contract for custom adapters;
-- structured decisions with stable denial reasons;
-- an in-memory adapter for tests, examples, and reference implementations.
+- structured decisions with stable reason codes;
+- an in-memory source for tests, examples, and reference implementations.
 
 The API is intentionally conservative: no matching grant means deny, and an active matching denial wins over a grant.
 
@@ -57,9 +57,9 @@ The API is intentionally conservative: no matching grant means deny, and an acti
 
 | Package | Purpose |
 | --- | --- |
-| @mizan/core | Direct evaluation, role normalization and retained legacy source/plan contracts |
+| @mizan/core | Direct evaluation, role normalization and access inspection |
 | @mizan/compose | Optional evidence acquisition, plans, guards and typed resource decisions |
-| @mizan/memory | Retained in-memory reference adapter for development and testing |
+| @mizan/memory | In-memory source that supplies principal-scoped facts to Compose |
 
 The checked-in package versions are 0.1.0, not a publication claim. Core and memory retain their documented fixed-version release policy. Compose's release coordination and public migration require the owner's release decision. See [consumer compatibility](docs/consumer-compatibility.md).
 
@@ -126,51 +126,45 @@ The demo shows:
 
 ## Minimal integration shape
 
-Mizan does not decide how your application stores roles or permissions. A source adapter translates your own data into Mizan facts.
+Mizan does not decide how your application stores roles or permissions. A source adapter translates your data into facts; Compose acquires them and Core evaluates them.
 
-A minimal in-memory example looks like this:
+Each `MemoryAdapter` uses one non-empty fixed `partitionKey`. A query for another partition returns unavailable without facts.
+
+This example assigns a role to one principal and evaluates it through the new authorizer:
 
 ~~~ts
-import { createMizan } from "@mizan/core";
-import { MemoryAdapter, useMemoryAdapter } from "@mizan/memory";
+import { accept, createAuthorizer } from "@mizan/compose";
+import { MemoryAdapter } from "@mizan/memory";
 
-const mizan = createMizan();
-
-const adapter = new MemoryAdapter({
-  roles: [
-    {
-      name: "support",
-      permissions: [
-        { permission: "files.read", effect: "grant" },
-      ],
-    },
-  ],
-  assignments: [
-    { principalId: "user_123", roleName: "support" },
-  ],
+const memory = new MemoryAdapter({
+  partitionKey: "example",
+  roleDefinitions: [{
+    name: "support",
+    permissions: [{ permission: "files.read", effect: "grant" }],
+  }],
+  roleAssignments: [{ principalId: "user_123", roleName: "support" }],
 });
 
-useMemoryAdapter(mizan, adapter);
+const authorizer = createAuthorizer({
+  policy: { riskLevels: ["low", "high"] },
+  bindContext: (context: { principalId: string }) => ({
+    subjectId: context.principalId,
+    partitionKey: "example",
+    scope: {},
+  }),
+  actions: {
+    "files.read": {
+      source: accept(memory.source, { consistency: "current", maxAgeMs: 5_000 }),
+      recognitionRequirements: [],
+    },
+  },
+});
 
-const authorization = mizan.forPrincipal("user_123");
-
-const result = await authorization.decide("files.read");
-
-console.log(result.decision); // "allow"
-console.log(result.reason);   // null
+const result = await authorizer.forContext({ principalId: "user_123" }).decide("files.read");
+console.log(result); // { outcome: "allow", code: "granted", recognition: "known" }
 ~~~
 
-A denial is structured and explainable:
-
-~~~ts
-const result = await authorization.decide("files.delete");
-
-if (result.decision === "deny") {
-  console.log(result.reason); // for example: "no-grant" or "matching-denial"
-}
-~~~
-
-For a real application, replace the memory source with an adapter that reads the application's database, cache, API, or another source. Mizan does not require the adapter to use a particular schema.
+Memory stores direct facts per principal and expands only that principal's role assignments. It returns facts, not decisions. A real application can replace it with a source backed by its own database, cache, API, or other data store.
 
 ## Adapter boundary
 
@@ -183,7 +177,7 @@ The adapter/source boundary is the main extensibility point:
 
 This means a project can keep its existing Prisma/PostgreSQL, Drizzle/SQLite, REST, cache, or custom storage design. A future integration can compose multiple sources or plans without moving persistence or authentication concerns into the core decision layer.
 
-The memory adapter is deliberately small and serves as a reference for writing custom adapters.
+The memory source is deliberately small and serves as a reference for writing custom sources.
 
 ## Testing
 
@@ -196,7 +190,7 @@ bun run build
 bun run verify:packed --skip-build
 ~~~
 
-See [consumer compatibility and release boundaries](docs/consumer-compatibility.md) for core-only and composed packed consumers, runtime proof, host responsibilities and pending owner release decisions. The legacy integration above remains supported; the new direct and composed contracts are not aliases of that API.
+See [consumer compatibility and release boundaries](docs/consumer-compatibility.md) for core-only, composed and memory packed consumers, runtime proof and host responsibilities. The pre-release legacy execution API is removed; the new contracts do not translate old `decision`/`reason` results.
 
 To test the browser demo, run `bun run --filter=@mizan/interactive-decision-demo dev`, then exercise the three principals and verify:
 

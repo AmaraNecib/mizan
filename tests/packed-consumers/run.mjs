@@ -65,10 +65,10 @@ try {
     archives[name] = archive;
     report.archives[name] = { sha256: hash(archive), files, manifest };
   }
-  for (const mode of ["core", "compose", "legacy"]) {
+  for (const mode of ["core", "compose", "memory"]) {
     const cwd = join(external, mode);
     mkdirSync(cwd);
-    const packages = mode === "core" ? ["core"] : mode === "compose" ? ["core", "compose"] : ["core", "memory"];
+    const packages = mode === "core" ? ["core"] : mode === "compose" ? ["core", "compose"] : ["core", "compose", "memory"];
     json(join(cwd, "package.json"), { name: `mizan-proof-${mode}`, private: true, type: "module",
       dependencies: Object.fromEntries(packages.map((p) => [`@mizan/${p}`, `file:${archives[p].replaceAll("\\", "/")}`])) });
     command("npm", ["install", "--offline", "--ignore-scripts", "--legacy-peer-deps", "--no-audit", "--no-fund", "--package-lock=false"], cwd);
@@ -81,24 +81,26 @@ try {
         assert.equal(hash(join(installed, relative(unpacked, file))), hash(file), `installed bytes changed: ${file}`);
       }
     }
-    assert(!existsSync(join(cwd, "node_modules/@mizan", mode === "core" ? "compose" : mode === "compose" ? "memory" : "compose")));
-    if (mode === "legacy") {
-      copyFileSync(join(root, "tests/packed-consumers/legacy-consumer.mjs"), join(cwd, "legacy-consumer.mjs"));
-      command(process.execPath, ["legacy-consumer.mjs"], cwd);
-      command("bun", ["legacy-consumer.mjs"], cwd);
-      report.consumers.legacy = { node: "passed", bun: "passed", path: cwd };
-      continue;
+    if (mode === "core") {
+      assert(!existsSync(join(cwd, "node_modules/@mizan/compose")) && !existsSync(join(cwd, "node_modules/@mizan/memory")));
+    } else if (mode === "compose") {
+      assert(!existsSync(join(cwd, "node_modules/@mizan/memory")));
     }
-    const names = mode === "core" ? ["core-consumer.ts"] : ["core-consumer.ts", "compose-consumer.ts", "types.ts"];
+    const names = mode === "core" ? ["core-consumer.ts"] : mode === "compose"
+      ? ["core-consumer.ts", "compose-consumer.ts", "types.ts"]
+      : ["core-consumer.ts", "compose-consumer.ts", "memory-consumer.ts", "types.ts"];
     for (const name of names) copyFileSync(join(fixtures, name), join(cwd, name));
     const options = { target: "ES2022", module: "NodeNext", moduleResolution: "NodeNext", strict: true,
       skipLibCheck: false, types: [], lib: ["ES2022"], outDir: "out" };
     json(join(cwd, "tsconfig.json"), { compilerOptions: options, include: names });
     command(process.execPath, [tsc, "-p", "tsconfig.json"], cwd);
     command(process.execPath, [tsc, "-p", "tsconfig.json", "--noEmit", "--module", "ESNext", "--moduleResolution", "bundler"], cwd);
-    const imports = mode === "core" ? 'import { run } from "./out/core-consumer.js";' :
-      'import { run as core } from "./out/core-consumer.js"; import { run } from "./out/compose-consumer.js";';
-    const calls = mode === "core" ? "await run();" : "await core(); await run();";
+    const imports = mode === "core" ? 'import { run } from "./out/core-consumer.js";' : mode === "compose"
+      ? 'import { run as core } from "./out/core-consumer.js"; import { run } from "./out/compose-consumer.js";'
+      : 'import { run as core } from "./out/core-consumer.js"; import { run as compose } from "./out/compose-consumer.js"; import { run } from "./out/memory-consumer.js";';
+    const calls = mode === "core" ? "await run();" : mode === "compose"
+      ? "await core(); await run();"
+      : "await core(); await compose(); await run();";
     const run = `${imports} ${calls}`;
     writeFileSync(join(cwd, "run.mjs"), run + '\nconsole.log("Consumer assertions passed");\n');
     command(process.execPath, ["run.mjs"], cwd);

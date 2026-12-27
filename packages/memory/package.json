@@ -2,7 +2,7 @@
   "name": "@mizan/memory",
   "version": "0.1.0",
   "type": "module",
-  "description": "In-memory adapter for Mizan authorization decision layer",
+  "description": "Principal-scoped in-memory facts source for Mizan",
   "license": "MIT",
   "exports": {
     ".": {

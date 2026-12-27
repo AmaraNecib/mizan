@@ -8,6 +8,22 @@ A build fixture can print 'packed consumer' while still importing workspace link
 
 Recent workerd versions expose `process` and `Buffer` without explicit Node compatibility flags. To prove a runtime-neutral package does not need them, mask those globals before importing its module graph. Workerd's virtual module resolver also needs explicit aliases for npm-style bare imports inside package directories. Keep those aliases in the retained configuration, not edits to the packed JavaScript.
 
+## Test generated workerd package registrations
+
+Created: 2026-12-27. Date source: capture date. Reviewed: 2026-12-27.
+
+A packed worker mode can import `@mizan/memory` while registering only Core and Compose. Dependency aliases do not register the imported package's root or its built modules. Workspace tests can also miss a supported root type that was removed from the package barrel.
+
+**Always**: For each packed consumer mode, test that its generated workerd registry contains every imported package root and built JavaScript module. Import supported types from the package root in the packed fixture.
+
+## Test role selection without timing thresholds
+
+Created: 2026-12-27. Date source: capture date. Reviewed: 2026-12-27.
+
+A memory source can normalize the full role catalog for every principal on every request. Elapsed-time assertions are noisy and do not show which definitions reached normalization.
+
+**Always**: Test that role selection returns only distinct definitions named by assignments. Keep the assignment list intact and test duplicate-assignment behavior separately.
+
 ## Gallery saves need interaction characterization
 
 The historical gallery already rechecked update permission at Save. Opening an editor as Admin, switching to Support, then dispatching a retained Save click denied the mutation and kept the car unchanged. The actual defects were stale trace output, restored controls and drafts lost during refresh.

@@ -34,6 +34,21 @@ export async function stopWorkerd(child, closed, waitMs = 2000) {
   }
 }
 
+export function packageNamesForMode(mode) {
+  if (mode === "core") return ["core"];
+  if (mode === "compose") return ["core", "compose"];
+  if (mode === "memory") return ["core", "compose", "memory"];
+  throw new TypeError(`Unsupported packed consumer mode: ${mode}`);
+}
+
+export function packageModuleEntries(packages) {
+  return packages.flatMap(({ name, files }) => [
+    `(name = ${JSON.stringify(`@mizan/${name}`)}, esModule = ${JSON.stringify(`export * from './${name}/index.js';`)})`,
+    ...files.filter((file) => file.endsWith(".js")).map((file) =>
+      `(name = ${JSON.stringify(`@mizan/${name}/${file}`)}, esModule = embed ${JSON.stringify(`node_modules/@mizan/${name}/dist/${file}`)})`),
+  ]);
+}
+
 export async function testWorkerd({ cwd, mode, executable, spawnChild = spawn, shutdownWaitMs }) {
   const binary = executable ?? "workerd";
   const version = spawnSync(binary, ["--version"], { encoding: "utf8", timeout: 10_000 });
@@ -42,17 +57,20 @@ export async function testWorkerd({ cwd, mode, executable, spawnChild = spawn, s
     assert(absent && !executable && process.env.REQUIRE_WORKERD !== "1", `configured workerd unavailable: ${version.error ?? version.stderr}`);
     return { cloudflareWorkers: "untested: workerd not installed on PATH", vercelEdgeAdapter: "untested: no local workerd" };
   }
-  const modules = [];
-  for (const name of mode === "core" ? ["core"] : ["core", "compose"]) {
-    modules.push(`(name = ${JSON.stringify(`@mizan/${name}`)}, esModule = ${JSON.stringify(`export * from './${name}/index.js';`)})`);
-    for (const file of readdirSync(join(cwd, "node_modules/@mizan", name, "dist")).filter((f) => f.endsWith(".js"))) {
-      modules.push(`(name = ${JSON.stringify(`@mizan/${name}/${file}`)}, esModule = embed ${JSON.stringify(`node_modules/@mizan/${name}/dist/${file}`)})`);
-    }
-  }
+  const packageNames = packageNamesForMode(mode);
+  const modules = packageModuleEntries(packageNames.map((name) => ({
+    name,
+    files: readdirSync(join(cwd, "node_modules/@mizan", name, "dist")),
+  })));
   modules.push('(name = "@mizan/core/normalization", esModule = "export * from \'./normalization.js\';")');
   // workerd resolves a bare import relative to its containing virtual directory.
-  if (mode === "compose") modules.push('(name = "@mizan/compose/@mizan/core", esModule = "export * from \'../../core/index.js\';")');
-  for (const name of mode === "core" ? ["core"] : ["core", "compose"]) {
+  if (mode !== "core") modules.push('(name = "@mizan/compose/@mizan/core", esModule = "export * from \'../../core/index.js\';")');
+  if (mode === "memory") {
+    modules.push('(name = "@mizan/memory/@mizan/core", esModule = "export * from \'../../core/index.js\';")');
+    modules.push('(name = "@mizan/memory/@mizan/core/normalization", esModule = "export * from \'../../../core/normalization.js\';")');
+  }
+  const consumerNames = packageNames;
+  for (const name of consumerNames) {
     modules.push(`(name = "${name}-consumer.js", esModule = embed "out/${name}-consumer.js")`);
   }
   writeFileSync(join(cwd, "worker.js"), `
@@ -67,7 +85,8 @@ async function edgeHandler() {
   }
   const { run: core } = await import("./core-consumer.js");
   await core();
-  ${mode === "compose" ? 'const { run: compose } = await import("./compose-consumer.js"); await compose();' : ""}
+  ${mode !== "core" ? 'const { run: compose } = await import("./compose-consumer.js"); await compose();' : ""}
+  ${mode === "memory" ? 'const { run: memory } = await import("./memory-consumer.js"); await memory();' : ""}
   return Response.json({ passed: true, nodeCompatibility: false });
 }
 export default { fetch: edgeHandler };

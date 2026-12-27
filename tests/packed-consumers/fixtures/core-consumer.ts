@@ -1,11 +1,12 @@
+import * as core from "@mizan/core";
 import {
-  createMizan,
   defineStates,
   evaluate,
   inspectAccess,
   toPublic,
   type AccessInspectionAdapter,
   type AccessInspectionOptions,
+  type AccessInspectionResult,
   type AccessInspectionReadContext,
   type AssignmentStates,
   type AssignmentStatus,
@@ -14,6 +15,10 @@ import {
   type SupportedAssignmentStatuses,
 } from "@mizan/core";
 import { expandRoles } from "@mizan/core/normalization";
+
+type PackedRootInspectionResult = AccessInspectionResult<"records:read">;
+const rootInspectionResultTypeProbe: PackedRootInspectionResult | undefined = undefined;
+void rootInspectionResultTypeProbe;
 
 function assert(condition: unknown, message: string): asserts condition {
   if (!condition) throw new Error(`Packed core consumer failed: ${message}`);
@@ -174,6 +179,11 @@ const invalidRoleAction: InspectionAction<"records:read"> = { action: "records:r
 void invalidRoleAction;
 
 export async function run(): Promise<void> {
+  const retiredExecutionExports = ["createMizan", "Mizan", "PrincipalEvaluator", "can", "decide", "matchesPermission"] as const;
+  for (const name of retiredExecutionExports) {
+    assert(!Object.hasOwn(core, name), `retired core export ${name} is absent at runtime`);
+  }
+
   const broadResult = await inspectAccess(broadMapped, { principalId: "p-1", organizationScope: "all-organizations" });
   assert(broadResult.status === "ok", "explicit broad query returns a complete report");
   if (broadResult.status === "ok") {
@@ -186,11 +196,12 @@ export async function run(): Promise<void> {
     const arrays: readonly (readonly unknown[])[] = [broadResult.report.roleAssignments, broadResult.report.directAllows, broadResult.report.directDenies];
     assert(arrays.length === 3, "successful broad reports keep every collection present");
   }
-  const decisionOnly = createMizan();
-  decisionOnly.registerSource("decisions", {
-    async resolve() { return { status: "facts", facts: [{ permission: "records:read", effect: "grant" }] }; },
+  const decisionOnly = evaluate({
+    action: "records:read",
+    at: 1_000,
+    snapshot: { knownActions: ["records:read"], facts: [{ permission: "records:read", effect: "grant" }] },
   });
-  assert((await decisionOnly.forPrincipal("p-1").can("records:read")), "decision-only source works without inspection support");
+  assert(decisionOnly.outcome === "allow", "direct evaluator works without composition");
 
   const inspection = await inspectAccess({ ...codeMapped, roleDefinitions: literalRoleDefinitions }, { principalId: "p-1", orgId: "org-a" });
   if (false) {
