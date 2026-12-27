@@ -1,4 +1,4 @@
-import type { RecurringSchedule } from "./index.js";
+import type { RecurringSchedule } from "./recurring-schedule.js";
 import { normalizeSchedules, scheduleMatches } from "./recurring-time.js";
 
 export type AssignmentStatus = "active" | "future" | "outside-schedule" | "expired";

@@ -51,8 +51,13 @@ export async function testWorkerd({ cwd, mode, executable, spawnChild = spawn, s
   }
   modules.push('(name = "@mizan/core/normalization", esModule = "export * from \'./normalization.js\';")');
   // workerd resolves a bare import relative to its containing virtual directory.
-  if (mode === "compose") modules.push('(name = "@mizan/compose/@mizan/core", esModule = "export * from \'../../core/index.js\';")');
-  for (const name of mode === "core" ? ["core"] : ["core", "compose"]) {
+  if (mode !== "core") modules.push('(name = "@mizan/compose/@mizan/core", esModule = "export * from \'../../core/index.js\';")');
+  if (mode === "memory") {
+    modules.push('(name = "@mizan/memory/@mizan/core", esModule = "export * from \'../../core/index.js\';")');
+    modules.push('(name = "@mizan/memory/@mizan/core/normalization", esModule = "export * from \'../../../core/normalization.js\';")');
+  }
+  const consumerNames = mode === "core" ? ["core"] : mode === "compose" ? ["core", "compose"] : ["core", "compose", "memory"];
+  for (const name of consumerNames) {
     modules.push(`(name = "${name}-consumer.js", esModule = embed "out/${name}-consumer.js")`);
   }
   writeFileSync(join(cwd, "worker.js"), `
@@ -67,7 +72,8 @@ async function edgeHandler() {
   }
   const { run: core } = await import("./core-consumer.js");
   await core();
-  ${mode === "compose" ? 'const { run: compose } = await import("./compose-consumer.js"); await compose();' : ""}
+  ${mode !== "core" ? 'const { run: compose } = await import("./compose-consumer.js"); await compose();' : ""}
+  ${mode === "memory" ? 'const { run: memory } = await import("./memory-consumer.js"); await memory();' : ""}
   return Response.json({ passed: true, nodeCompatibility: false });
 }
 export default { fetch: edgeHandler };

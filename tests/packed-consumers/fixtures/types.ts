@@ -1,4 +1,18 @@
 import { evaluate, type AuthorizationPolicy } from "@mizan/core";
+type CoreExports = typeof import("@mizan/core");
+// @ts-expect-error createMizan was removed from the public package entry point
+type RemovedCreateMizan = CoreExports["createMizan"];
+// @ts-expect-error Mizan was removed from the public package entry point
+type RemovedMizan = CoreExports["Mizan"];
+// @ts-expect-error PrincipalEvaluator was removed from the public package entry point
+type RemovedPrincipalEvaluator = CoreExports["PrincipalEvaluator"];
+// @ts-expect-error standalone legacy can was removed from the public package entry point
+type RemovedLegacyCan = CoreExports["can"];
+// @ts-expect-error standalone legacy decide was removed from the public package entry point
+type RemovedLegacyDecide = CoreExports["decide"];
+// @ts-expect-error old permission matcher was removed from the public package entry point
+type RemovedLegacyMatcher = CoreExports["matchesPermission"];
+void (0 as unknown as RemovedCreateMizan | RemovedMizan | RemovedPrincipalEvaluator | RemovedLegacyCan | RemovedLegacyDecide | RemovedLegacyMatcher);
 import { accept, createAuthorizer, forAction, type ResourceCondition, type Source } from "@mizan/compose";
 
 type Context = { readonly principalId: string };

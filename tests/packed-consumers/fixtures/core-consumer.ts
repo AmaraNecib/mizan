@@ -1,5 +1,4 @@
 import {
-  createMizan,
   defineStates,
   evaluate,
   inspectAccess,
@@ -186,11 +185,12 @@ export async function run(): Promise<void> {
     const arrays: readonly (readonly unknown[])[] = [broadResult.report.roleAssignments, broadResult.report.directAllows, broadResult.report.directDenies];
     assert(arrays.length === 3, "successful broad reports keep every collection present");
   }
-  const decisionOnly = createMizan();
-  decisionOnly.registerSource("decisions", {
-    async resolve() { return { status: "facts", facts: [{ permission: "records:read", effect: "grant" }] }; },
+  const decisionOnly = evaluate({
+    action: "records:read",
+    at: 1_000,
+    snapshot: { knownActions: ["records:read"], facts: [{ permission: "records:read", effect: "grant" }] },
   });
-  assert((await decisionOnly.forPrincipal("p-1").can("records:read")), "decision-only source works without inspection support");
+  assert(decisionOnly.outcome === "allow", "direct evaluator works without composition");
 
   const inspection = await inspectAccess({ ...codeMapped, roleDefinitions: literalRoleDefinitions }, { principalId: "p-1", orgId: "org-a" });
   if (false) {

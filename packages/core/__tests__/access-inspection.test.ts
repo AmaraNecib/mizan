@@ -1,6 +1,5 @@
 import { describe, expect, it } from "bun:test";
 import { evaluate } from "../src/direct-evaluation.js";
-import { createMizan, type AuthorizationFact } from "../src/index.js";
 import { defineStates, inspectAccess, type AccessInspectionAdapter, type AssignmentStates } from "../src/access-inspection.js";
 import { handleInspectionRequest } from "./fixtures/access-inspection-host.js";
 
@@ -144,16 +143,19 @@ describe("inspectAccess", () => {
     expect(betaView).toMatchObject({ status: "ok", report: { directAllows: [{ id: "global-grant" }], directDenies: [{ id: "beta-deny" }] } });
     expect(acmeView).toMatchObject({ status: "ok", report: { directAllows: [{ id: "global-grant" }], directDenies: [] } });
 
-    const decisionFacts: AuthorizationFact[] = betaAcmeDirectEntries.map(({ action, effect, scope }) => ({
+    const decisionFacts = betaAcmeDirectEntries.map(({ action, effect, scope }) => ({
       permission: action,
       effect,
-      ...(scope.kind === "organization" ? { scope: scope.id } : {}),
+      ...(scope.kind === "organization" ? { scope: { organization: scope.id } } : {}),
     }));
-    const authorizer = createMizan();
-    authorizer.registerSource("direct-entries", { async resolve() { return { status: "facts", facts: decisionFacts }; } });
-    const principal = authorizer.forPrincipal("sara");
-    await expect(principal.decide("invoice:approve", { scope: "beta" })).resolves.toMatchObject({ decision: "deny", reason: "matching-denial" });
-    await expect(principal.decide("invoice:approve", { scope: "acme" })).resolves.toMatchObject({ decision: "allow" });
+    const evaluateAt = (organization: string) => evaluate({
+      action: "invoice:approve",
+      at: fixedInspectionInstant,
+      scope: { organization },
+      snapshot: { knownActions: ["invoice:approve"], facts: decisionFacts },
+    });
+    expect(evaluateAt("beta")).toEqual({ outcome: "deny", code: "explicit-deny" });
+    expect(evaluateAt("acme")).toEqual({ outcome: "allow", code: "granted", recognition: "known" });
 
     let getterCalls = 0;
     const ambiguous = Object.defineProperties({}, {
