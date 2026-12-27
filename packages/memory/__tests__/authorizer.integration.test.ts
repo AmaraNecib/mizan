@@ -49,6 +49,14 @@ function hiddenArray<Value>(...values: Value[]): Value[] {
 }
 
 describe("MemoryAdapter through the new authorizer", () => {
+  it("rejects unsupported config keys instead of silently dropping facts", () => {
+    const config = {
+      partitionKey: "test",
+      directFact: [{ principalId: "alice", fact: { permission: "records:read", effect: "grant" } }],
+    };
+    expect(() => new MemoryAdapter(config)).toThrow("Unsupported memory config field: directFact");
+  });
+
   it("isolates the same principal across fixed adapter partitions", async () => {
     const grantMemory = new MemoryAdapter({
       partitionKey: "partition-a",

@@ -185,6 +185,11 @@ export class MemoryAdapter {
 
   constructor(config: MemoryAdapterConfig) {
     const options = copyDataRecord(config, "Memory adapter config");
+    for (const key of Object.keys(options)) {
+      if (!["partitionKey", "directFacts", "roleDefinitions", "roleAssignments"].includes(key)) {
+        throw new AuthorizationFault(`Unsupported memory config field: ${key}`);
+      }
+    }
     const partitionKey = options.partitionKey;
     if (typeof partitionKey !== "string" || partitionKey.length === 0) {
       throw new AuthorizationFault("Memory partitionKey must be a non-empty string");
