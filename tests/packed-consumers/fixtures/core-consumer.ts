@@ -1,3 +1,4 @@
+import * as core from "@mizan/core";
 import {
   defineStates,
   evaluate,
@@ -173,6 +174,11 @@ const invalidRoleAction: InspectionAction<"records:read"> = { action: "records:r
 void invalidRoleAction;
 
 export async function run(): Promise<void> {
+  const retiredExecutionExports = ["createMizan", "Mizan", "PrincipalEvaluator", "can", "decide", "matchesPermission"] as const;
+  for (const name of retiredExecutionExports) {
+    assert(!Object.hasOwn(core, name), `retired core export ${name} is absent at runtime`);
+  }
+
   const broadResult = await inspectAccess(broadMapped, { principalId: "p-1", organizationScope: "all-organizations" });
   assert(broadResult.status === "ok", "explicit broad query returns a complete report");
   if (broadResult.status === "ok") {

@@ -10,9 +10,9 @@ const acceptance = { consistency: "current" as const, maxAgeMs: 5_000 };
 
 function setup(adapter: MemoryAdapter) {
   return createAuthorizer({
-    bindContext: (context: { principalId: string; scope?: Record<string, string> }) => ({
+    bindContext: (context: { principalId: string; partitionKey?: string; scope?: Record<string, string> }) => ({
       subjectId: context.principalId,
-      partitionKey: "test",
+      partitionKey: context.partitionKey ?? "test",
       scope: context.scope ?? {},
     }),
     policy,
@@ -49,8 +49,46 @@ function hiddenArray<Value>(...values: Value[]): Value[] {
 }
 
 describe("MemoryAdapter through the new authorizer", () => {
+  it("isolates the same principal across fixed adapter partitions", async () => {
+    const grantMemory = new MemoryAdapter({
+      partitionKey: "partition-a",
+      directFacts: [{ principalId: "alice", fact: { permission: "records:read", effect: "grant" } }],
+    });
+    const denyMemory = new MemoryAdapter({
+      partitionKey: "partition-b",
+      directFacts: [{ principalId: "alice", fact: { permission: "records:read", effect: "deny" } }],
+    });
+    const grantAuthorizer = setup(grantMemory);
+    const denyAuthorizer = setup(denyMemory);
+
+    const matchingGrant = await grantAuthorizer.forContext({ principalId: "alice", partitionKey: "partition-a" }).can("records:read");
+    const mismatchedGrant = await grantAuthorizer.forContext({ principalId: "alice", partitionKey: "partition-b" }).can("records:read");
+    const matchingDenial = await denyAuthorizer.forContext({ principalId: "alice", partitionKey: "partition-b" }).can("records:read");
+    const mismatchedOutcome = await grantMemory.source.resolve({
+      subjectId: "alice",
+      partitionKey: "partition-b",
+      action: "records:read",
+      scope: {},
+      context: { principalId: "alice" },
+      startedAt: now,
+    });
+
+    expect(matchingGrant).toBe(true);
+    expect(matchingDenial).toBe(false);
+    expect(mismatchedGrant).toBe(false);
+    expect(mismatchedOutcome.status).toBe("unavailable");
+    expect(mismatchedOutcome).not.toHaveProperty("snapshot");
+  });
+
+  it("requires a non-empty fixed partition key", () => {
+    expect(() => new MemoryAdapter({} as unknown as MemoryAdapterConfig)).toThrow("Memory partitionKey must be a non-empty string");
+    expect(() => new MemoryAdapter({ partitionKey: "" })).toThrow("Memory partitionKey must be a non-empty string");
+    expect(() => new MemoryAdapter({ partitionKey: 1 } as unknown as MemoryAdapterConfig)).toThrow("Memory partitionKey must be a non-empty string");
+  });
+
   it("accepts non-enumerable config fields and array entries", async () => {
     const config = hiddenRecord([
+      ["partitionKey", "test"],
       ["roleDefinitions", hiddenArray({ name: "reader", permissions: [{ permission: "records:read", effect: "grant" as const }] })],
       ["roleAssignments", hiddenArray({ principalId: "alice", roleName: "reader" })],
       ["directFacts", hiddenArray(hiddenRecord([
@@ -64,9 +102,9 @@ describe("MemoryAdapter through the new authorizer", () => {
     await expect(auth.forContext({ principalId: "bob" }).can("records:read")).resolves.toBe(true);
   });
 
-  it("rejects an accessor-backed config property without invoking its getter", () => {
+  it("rejects an accessor-backed partition key without invoking its getter", () => {
     let reads = 0;
-    const config = Object.defineProperty({}, "roleDefinitions", {
+    const config = Object.defineProperty({}, "partitionKey", {
       get() {
         reads += 1;
         return [];
@@ -93,7 +131,7 @@ describe("MemoryAdapter through the new authorizer", () => {
       enumerable: true,
       configurable: true,
     });
-    const config = { roleDefinitions: definitions };
+    const config = { partitionKey: "test", roleDefinitions: definitions };
     let threw = false;
     try {
       new MemoryAdapter(config as unknown as MemoryAdapterConfig);
@@ -114,7 +152,7 @@ describe("MemoryAdapter through the new authorizer", () => {
     });
     let threw = false;
     try {
-      new MemoryAdapter({ directFacts: [entry as unknown as MemoryAdapterConfig["directFacts"][number]] });
+      new MemoryAdapter({ partitionKey: "test", directFacts: [entry as unknown as MemoryAdapterConfig["directFacts"][number]] });
     } catch {
       threw = true;
     }
@@ -132,7 +170,7 @@ describe("MemoryAdapter through the new authorizer", () => {
     });
     let threw = false;
     try {
-      new MemoryAdapter({ directFacts: [entry as unknown as MemoryAdapterConfig["directFacts"][number]] });
+      new MemoryAdapter({ partitionKey: "test", directFacts: [entry as unknown as MemoryAdapterConfig["directFacts"][number]] });
     } catch {
       threw = true;
     }
@@ -141,6 +179,7 @@ describe("MemoryAdapter through the new authorizer", () => {
   it("rejects unknown role assignments without changing existing access", async () => {
     const roleDefinitions = [{ name: "reader", permissions: [{ permission: "records:read", effect: "grant" as const }] }];
     const memory = new MemoryAdapter({
+      partitionKey: "test",
       roleDefinitions,
       roleAssignments: [{ principalId: "alice", roleName: "reader" }],
       directFacts: [{ principalId: "bob", fact: { permission: "records:read", effect: "grant" } }],
@@ -159,6 +198,7 @@ describe("MemoryAdapter through the new authorizer", () => {
     let constructorError: unknown;
     try {
       new MemoryAdapter({
+        partitionKey: "test",
         roleDefinitions,
         roleAssignments: [{ principalId: "alice", roleName: "missing" }],
       });
@@ -175,6 +215,7 @@ describe("MemoryAdapter through the new authorizer", () => {
 
   it("retains own __proto__ scope dimensions in role permissions and assignments", async () => {
     const roleScopedMemory = new MemoryAdapter({
+      partitionKey: "test",
       roleDefinitions: [{
         name: "role-reader",
         permissions: [{ permission: "records:read", effect: "grant", scope: protoScope("from-role") }],
@@ -186,6 +227,7 @@ describe("MemoryAdapter through the new authorizer", () => {
     await expect(roleAuth.forContext({ principalId: "alice", scope: {} }).can("records:read")).resolves.toBe(false);
 
     const assignmentScopedMemory = new MemoryAdapter({
+      partitionKey: "test",
       roleDefinitions: [{ name: "assignment-reader", permissions: [{ permission: "records:read", effect: "grant" }] }],
       roleAssignments: [{ principalId: "bob", roleName: "assignment-reader", scope: protoScope("from-assignment") }],
     });
@@ -221,6 +263,7 @@ describe("MemoryAdapter through the new authorizer", () => {
       ["schedules", [assignmentSchedule]],
     ]);
     const memory = new MemoryAdapter({
+      partitionKey: "test",
       roleDefinitions: [constructorDefinition as unknown as RoleDefinition],
       roleAssignments: [constructorAssignment as unknown as MemoryRoleAssignment],
     });
@@ -261,6 +304,7 @@ describe("MemoryAdapter through the new authorizer", () => {
   });
   it("isolates principals, expands role grants, and lets an explicit denial win", async () => {
     const memory = new MemoryAdapter({
+      partitionKey: "test",
       roleDefinitions: [{
         name: "reader",
         permissions: [{ permission: "records:read", effect: "grant" }],
@@ -282,6 +326,7 @@ describe("MemoryAdapter through the new authorizer", () => {
 
   it("preserves scope and temporal restrictions on facts", async () => {
     const memory = new MemoryAdapter({
+      partitionKey: "test",
       directFacts: [{
         principalId: "alice",
         fact: {
@@ -315,6 +360,7 @@ describe("MemoryAdapter through the new authorizer", () => {
 
   it("applies role-assignment bounds and removes role assignments through the new path", async () => {
     const memory = new MemoryAdapter({
+      partitionKey: "test",
       roleDefinitions: [{ name: "reader", permissions: [{ permission: "records:read", effect: "grant" }] }],
     });
     memory.assignRole({ principalId: "alice", roleName: "reader", startsAt: now + 1 });
@@ -338,6 +384,7 @@ describe("MemoryAdapter through the new authorizer", () => {
       enumerable: true,
     });
     expect(() => new MemoryAdapter({
+      partitionKey: "test",
       roleDefinitions: [{ name: "reader", permissions: [] }],
       roleAssignments: [principalAccessor as unknown as MemoryRoleAssignment],
     })).toThrow();
@@ -351,7 +398,7 @@ describe("MemoryAdapter through the new authorizer", () => {
       },
       enumerable: true,
     });
-    const memory = new MemoryAdapter({ roleDefinitions: [{ name: "reader", permissions: [] }] });
+    const memory = new MemoryAdapter({ partitionKey: "test", roleDefinitions: [{ name: "reader", permissions: [] }] });
     expect(() => memory.assignRole(roleAccessor as unknown as MemoryRoleAssignment)).toThrow();
     expect(roleReads).toBe(0);
   });
@@ -382,6 +429,7 @@ describe("MemoryAdapter through the new authorizer", () => {
       schedules: [{ timezone: "America/New_York", weeks: [{ day: "thursday" as const, times: [assignmentTime] }] }],
     };
     const memory = new MemoryAdapter({
+      partitionKey: "test",
       directFacts: [{ principalId: "alice", fact: directFact }],
       roleDefinitions: [roleDefinition],
       roleAssignments: [roleAssignment],
@@ -440,7 +488,7 @@ describe("MemoryAdapter through the new authorizer", () => {
   });
 
   it("copies inputs passed to addFact, addRole, and assignRole", async () => {
-    const memory = new MemoryAdapter();
+    const memory = new MemoryAdapter({ partitionKey: "test" });
     const time = { start: "11:00", end: "13:00" };
     const fact = {
       permission: "direct:read",
@@ -486,7 +534,7 @@ describe("MemoryAdapter through the new authorizer", () => {
   });
 
   it("returns facts, not a decision, with the query's binding", async () => {
-    const memory = new MemoryAdapter();
+    const memory = new MemoryAdapter({ partitionKey: "test" });
     const query = {
       subjectId: "alice",
       partitionKey: "test",

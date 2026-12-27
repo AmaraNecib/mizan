@@ -18,6 +18,7 @@ export type MemoryRoleAssignment = RoleAssignment & {
 };
 
 export type MemoryAdapterConfig = {
+  readonly partitionKey: string;
   readonly directFacts?: readonly MemoryFact[];
   readonly roleDefinitions?: readonly RoleDefinition[];
   readonly roleAssignments?: readonly MemoryRoleAssignment[];
@@ -171,6 +172,7 @@ function copyRoleAssignment(value: unknown): MemoryRoleAssignment {
 
 /** In-memory facts for tests and single-process applications. */
 export class MemoryAdapter {
+  private readonly partitionKey: string;
   private readonly directFacts = new Map<string, EffectiveFact[]>();
   private readonly roleDefinitions = new Map<string, RoleDefinition>();
   private readonly roleAssignments = new Map<string, MemoryRoleAssignment[]>();
@@ -181,8 +183,13 @@ export class MemoryAdapter {
     resolve: async (query) => this.resolve(query),
   };
 
-  constructor(config: MemoryAdapterConfig = {}) {
+  constructor(config: MemoryAdapterConfig) {
     const options = copyDataRecord(config, "Memory adapter config");
+    const partitionKey = options.partitionKey;
+    if (typeof partitionKey !== "string" || partitionKey.length === 0) {
+      throw new AuthorizationFault("Memory partitionKey must be a non-empty string");
+    }
+    this.partitionKey = partitionKey;
     const roleDefinitions = options.roleDefinitions === undefined
       ? []
       : copyDataArray(options.roleDefinitions, "Memory role definitions");
@@ -261,6 +268,9 @@ export class MemoryAdapter {
   }
 
   private async resolve(query: MemorySourceQuery): Promise<MemorySourceOutcome> {
+    if (query.partitionKey !== this.partitionKey) {
+      return { status: "unavailable", code: "memory-partition-mismatch" };
+    }
     const directFacts = this.directFacts.get(query.subjectId) ?? [];
     const assignments = this.roleAssignments.get(query.subjectId) ?? [];
     const expanded = expandRoles(

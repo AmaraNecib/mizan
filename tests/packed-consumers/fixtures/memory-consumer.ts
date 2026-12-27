@@ -6,6 +6,7 @@ function assert(condition: unknown, message: string): asserts condition {
 }
 
 const memory = new MemoryAdapter({
+  partitionKey: "packed-fixture",
   roleDefinitions: [{ name: "reader", permissions: [{ permission: "records:read", effect: "grant" }] }],
   roleAssignments: [{ principalId: "alice", roleName: "reader" }],
   directFacts: [{ principalId: "alice", fact: { permission: "records:read", effect: "deny" } }],

@@ -128,6 +128,8 @@ The demo shows:
 
 Mizan does not decide how your application stores roles or permissions. A source adapter translates your data into facts; Compose acquires them and Core evaluates them.
 
+Each `MemoryAdapter` uses one non-empty fixed `partitionKey`. A query for another partition returns unavailable without facts.
+
 This example assigns a role to one principal and evaluates it through the new authorizer:
 
 ~~~ts
@@ -135,6 +137,7 @@ import { accept, createAuthorizer } from "@mizan/compose";
 import { MemoryAdapter } from "@mizan/memory";
 
 const memory = new MemoryAdapter({
+  partitionKey: "example",
   roleDefinitions: [{
     name: "support",
     permissions: [{ permission: "files.read", effect: "grant" }],
