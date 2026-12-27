@@ -24,6 +24,7 @@ export type {
   AccessInspectionQuery,
   AccessInspectionReadContext,
   AccessInspectionReadResult,
+  AccessInspectionResult,
   AccessInspectionReport,
   AllOrganizationsInspectionQuery,
   AssignmentStates,

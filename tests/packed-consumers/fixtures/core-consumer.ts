@@ -6,6 +6,7 @@ import {
   toPublic,
   type AccessInspectionAdapter,
   type AccessInspectionOptions,
+  type AccessInspectionResult,
   type AccessInspectionReadContext,
   type AssignmentStates,
   type AssignmentStatus,
@@ -14,6 +15,10 @@ import {
   type SupportedAssignmentStatuses,
 } from "@mizan/core";
 import { expandRoles } from "@mizan/core/normalization";
+
+type PackedRootInspectionResult = AccessInspectionResult<"records:read">;
+const rootInspectionResultTypeProbe: PackedRootInspectionResult | undefined = undefined;
+void rootInspectionResultTypeProbe;
 
 function assert(condition: unknown, message: string): asserts condition {
   if (!condition) throw new Error(`Packed core consumer failed: ${message}`);

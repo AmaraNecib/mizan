@@ -2,7 +2,21 @@ import assert from "node:assert/strict";
 import { mock, test } from "node:test";
 import childProcess from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
-import { testWorkerd } from "./workerd.mjs";
+import { packageModuleEntries, packageNamesForMode, testWorkerd } from "./workerd.mjs";
+
+test("memory workerd mode generates every package root and built module registration", () => {
+  const names = packageNamesForMode("memory");
+  assert.deepEqual(names, ["core", "compose", "memory"]);
+  const entries = packageModuleEntries(names.map((name) => ({ name, files: ["index.js", "index.d.ts"] })));
+  assert.deepEqual(entries, [
+    `(name = "@mizan/core", esModule = "export * from './core/index.js';")`,
+    `(name = "@mizan/core/index.js", esModule = embed "node_modules/@mizan/core/dist/index.js")`,
+    `(name = "@mizan/compose", esModule = "export * from './compose/index.js';")`,
+    `(name = "@mizan/compose/index.js", esModule = embed "node_modules/@mizan/compose/dist/index.js")`,
+    `(name = "@mizan/memory", esModule = "export * from './memory/index.js';")`,
+    `(name = "@mizan/memory/index.js", esModule = embed "node_modules/@mizan/memory/dist/index.js")`,
+  ]);
+});
 
 test("an explicitly configured missing runtime fails instead of claiming a skip", async () => {
   await assert.rejects(testWorkerd({ cwd: process.cwd(), mode: "core", executable: "mizan-no-such-workerd-executable" }), /configured workerd unavailable/);

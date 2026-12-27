@@ -7,6 +7,7 @@ import { AuthorizationFault } from "@mizan/core";
 import type { EffectiveFact, Scope } from "@mizan/core";
 import { expandRoles } from "@mizan/core/normalization";
 import type { RoleAssignment, RoleDefinition } from "@mizan/core/normalization";
+import { selectAssignedRoleDefinitions } from "./role-selection.js";
 
 export type MemoryFact = {
   readonly principalId: string;
@@ -278,8 +279,9 @@ export class MemoryAdapter {
     }
     const directFacts = this.directFacts.get(query.subjectId) ?? [];
     const assignments = this.roleAssignments.get(query.subjectId) ?? [];
+    const roleDefinitions = selectAssignedRoleDefinitions(this.roleDefinitions, assignments);
     const expanded = expandRoles(
-      [...this.roleDefinitions.values()],
+      roleDefinitions,
       assignments.map(({ principalId: _principalId, ...assignment }) => assignment),
       directFacts,
     );
