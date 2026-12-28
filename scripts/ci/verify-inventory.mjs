@@ -42,7 +42,7 @@ function runCommands(jobText) {
     }
   }
   const literalCommands = new Set([
-    "bun install --frozen-lockfile", "bun run typecheck", "bun run lint",
+    "bun install --frozen-lockfile", "bun run typecheck", "bun run lint", "bun run test:application",
     "bun run build", "bun run test:packed-runner", "bun run verify:packed --skip-build",
     "node --test scripts/ci/verify-ci.test.mjs", "node scripts/ci/verify-aggregate.mjs",
   ]);
@@ -150,7 +150,7 @@ export async function verifyInventory({ root, workflow }) {
   }
 
   requireCommands(jobs, "core_memory", [
-    "bun run typecheck", "bun run lint", "node --test scripts/ci/verify-ci.test.mjs",
+    "bun run typecheck", "bun run lint", "node --test scripts/ci/verify-ci.test.mjs", "bun run test:application",
   ]);
   requireCommands(jobs, "gallery", [
     "bun run --filter='@mizan/interactive-decision-demo' test",

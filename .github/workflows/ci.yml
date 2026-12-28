@@ -42,6 +42,9 @@ jobs:
           bun run --filter='@mizan/core' test
           bun run --filter='@mizan/memory' test
 
+      - name: Test application consumer guards and handlers
+        run: bun run test:application
+
   compose:
     name: Compose tests
     runs-on: ubuntu-latest

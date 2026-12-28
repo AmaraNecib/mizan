@@ -1,0 +1,16 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "mizan-tanstack-consumer",
+  "main": "@tanstack/react-start/server-entry",
+  "compatibility_date": "2026-12-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "assets": { "directory": "dist/client", "binding": "ASSETS" },
+  "d1_databases": [
+    { "binding": "DB", "database_name": "mizan-tanstack-consumer", "database_id": "local-only-replace-before-deploy" }
+  ],
+  "vars": {
+    "PUBLIC_BASE_URL": "http://localhost:3000",
+    "TRUSTED_ORIGIN": "http://localhost:3000",
+    "APP_PARTITION_KEY": "sample-projects"
+  }
+}

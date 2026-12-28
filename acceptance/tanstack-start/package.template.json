@@ -1,0 +1,38 @@
+{
+  "name": "mizan-tanstack-acceptance",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@better-auth/drizzle-adapter": "1.7.29",
+    "@cloudflare/vite-plugin": "1.72.1",
+    "@tanstack/react-query": "5.108.6",
+    "@tanstack/react-router": "1.171.0",
+    "@tanstack/react-router-ssr-query": "1.167.3",
+    "@tanstack/react-start": "1.170.1",
+    "@types/node": "26.6.11",
+    "@types/react": "19.3.3",
+    "@types/react-dom": "19.3.0",
+    "@vitejs/plugin-react": "6.3.1",
+    "better-auth": "1.7.29",
+    "drizzle-orm": "0.45.4",
+    "react": "19.1.10",
+    "react-dom": "19.1.10",
+    "vite": "8.4.1",
+    "wrangler": "4.171.0",
+    "@mizan/core": "__MIZAN_CORE_TARBALL__",
+    "@mizan/compose": "__MIZAN_COMPOSE_TARBALL__",
+    "@tanstack/query-core": "5.108.6"
+  },
+  "scripts": {
+    "dev": "vite --host 127.0.0.1",
+    "build": "vite build",
+    "typecheck": "tsc --noEmit",
+    "types:worker": "wrangler types",
+    "migrate:local": "wrangler d1 migrations apply DB --local --config dist/server/wrangler.json",
+    "accept:local": "node scripts/accept-local.mjs",
+    "test:cache": "node --test scripts/private-query-state.test.mjs"
+  },
+  "devDependencies": {
+    "typescript": "5.9.3"
+  }
+}
