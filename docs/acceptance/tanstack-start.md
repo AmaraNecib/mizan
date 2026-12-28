@@ -106,7 +106,7 @@ A missing deployed origin or authorization is an external blocker, not a pass. D
 
 The eventual consumer should expose distinct commands for local setup, local HTTP acceptance, deployment-target build, and live-origin acceptance. Commands must not create Cloudflare resources, deploy, change account settings, bill an account, or switch to a live target implicitly. Live commands require explicit target configuration and must fail before making requests when that configuration is missing.
 
-The exact commands and runtime versions belong in evidence once implementation establishes them. This contract does not prescribe a guessed command that may change across the approved TanStack/Cloudflare tool versions.
+The template exposes `build:deployment` and `accept:live` for the two remote-target checks. Both require explicit arguments and perform no deployment or resource creation. `build:deployment` only runs Vite with the validated Wrangler target config. `accept:live` needs an HTTPS `*.workers.dev` origin and an absolute path to an untracked synthetic-fixture file. A successful script run does not replace persisted live-origin evidence, and missing remote access remains `NOT RUN`.
 
 ## Source references
 

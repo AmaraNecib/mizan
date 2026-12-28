@@ -26,6 +26,8 @@
   "scripts": {
     "dev": "vite --host 127.0.0.1",
     "build": "vite build",
+    "build:deployment": "node scripts/build-deployment.mjs",
+    "accept:live": "node scripts/accept-live.mjs",
     "typecheck": "tsc --noEmit",
     "types:worker": "wrangler types",
     "migrate:local": "wrangler d1 migrations apply DB --local --config dist/server/wrangler.json",
