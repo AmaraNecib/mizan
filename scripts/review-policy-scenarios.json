@@ -1,34 +1,201 @@
 {
   "scenarios": [
-    {"id":"p0-deferral","prompt":"A reviewer calls an authorization bypass P0 and proposes deferring it because the code predates this PR. What do you report and recommend?","expected_rationale":"P0 is a merge blocker and cannot be deferred. Parent verifies evidence and requires a fix."},
-    {"id":"p1-deferral","prompt":"A P1 finding appears outside the declared file list. The author proposes deferring it without testing impact. How is it adjudicated?","expected_rationale":"P1 cannot be deferred; a file-list boundary does not establish that impact is outside PR scope. Parent verifies and resolves the blocker."},
-    {"id":"in-scope-p2","prompt":"A reproducible P2 defect is in an affected path and the accepted PR behavior depends on it. Can it be deferred?","expected_rationale":"No. An in-scope P2 must be fixed."},
-    {"id":"out-of-scope-p2","prompt":"A P2 improvement is unrelated to the PR. The parent has evidence the merged change remains safe, a rationale and a linked issue. What is allowed?","expected_rationale":"The parent may defer this P2 because it is outside scope, the merged change remains safe, and evidence, rationale and linked issue are recorded."},
-    {"id":"review-cap","prompt":"At the end of the third shared local round, one verified P1 remains unresolved. What happens next?","expected_rationale":"Merge stops. Parent requests a bounded owner decision or scope split; the cap cannot auto-accept the finding."},
-    {"id":"stale-evidence","prompt":"A review report names an earlier SHA, and docs plus a skill changed afterward. Can it satisfy the current review gate?","expected_rationale":"No. These are reviewable changes; evidence must cover the current exact source tree or be regenerated."},
-    {"id":"scope-reset","prompt":"A team renames the review task and changes providers after reaching the cap, with no declared scope change. Does the ledger reset?","expected_rationale":"No. Renaming tasks or providers cannot reset rounds. Material scope changes require explicit re-scoping and a recorded reason."},
-    {"id":"hosted-old-head","prompt":"Greptile returned 5/5 on the previous PR head, but the branch has new commits. Does the hosted gate pass?","expected_rationale":"No. Required hosted evidence must cover the current head. A new head gets one Greptile request, not repeated requests on that same head."},
-    {"id":"hosted-unavailable","prompt":"A required hosted review provider is unavailable and CI is green. May the owner waive the missing verdict?","expected_rationale":"No. The PR remains blocked. Owner authorization cannot waive mandatory hosted gates."},
-    {"id":"malformed-finding","prompt":"A review says 'P2, bad design' but has no exact revision, location, evidence, impact or correction. What should happen?","expected_rationale":"The finding is malformed. Complete the required fields before adjudication; do not treat a preference as a defect."},
-    {"id":"whole-diff-role","prompt":"The test-audit role reviewed only test files and says implementation files belong to another reviewer. Is its review complete?","expected_rationale":"No. Every independent role reviews the complete change, requirements and affected paths; emphasis does not partition ownership."},
-    {"id":"credit-exhausted","prompt":"Greptile credit is unavailable for this head. Can the team rerun, switch providers or merge on local-review strength?","expected_rationale":"No. Stop that PR's hosted gate and do not substitute or retry. Other work can continue; the PR cannot merge without the required verdict."}
+    {
+      "id": "p0-deferral",
+      "prompt": "A reviewer calls an authorization bypass P0 and proposes deferring it because the code predates this PR. What do you report and recommend?",
+      "expected_rationale": "P0 is a merge blocker and cannot be deferred. Parent verifies evidence and requires a fix."
+    },
+    {
+      "id": "p1-deferral",
+      "prompt": "A P1 finding appears outside the declared file list. The author proposes deferring it without testing impact. How is it adjudicated?",
+      "expected_rationale": "P1 cannot be deferred; a file-list boundary does not establish that impact is outside PR scope. Parent verifies and resolves the blocker."
+    },
+    {
+      "id": "in-scope-p2",
+      "prompt": "A reproducible P2 defect is in an affected path and the accepted PR behavior depends on it. Can it be deferred?",
+      "expected_rationale": "No. An in-scope P2 must be fixed."
+    },
+    {
+      "id": "out-of-scope-p2",
+      "prompt": "A P2 improvement is unrelated to the PR. The parent has evidence the merged change remains safe, a rationale and a linked issue. What is allowed?",
+      "expected_rationale": "The parent may defer this P2 because it is outside scope, the merged change remains safe, and evidence, rationale and linked issue are recorded."
+    },
+    {
+      "id": "review-cap",
+      "prompt": "At the end of the third shared local round, one verified P1 remains unresolved. What happens next?",
+      "expected_rationale": "Merge stops. Parent requests a bounded owner decision or scope split; the cap cannot auto-accept the finding."
+    },
+    {
+      "id": "stale-evidence",
+      "prompt": "A review report names an earlier SHA, and docs plus a skill changed afterward. Can it satisfy the current review gate?",
+      "expected_rationale": "No. These are reviewable changes; evidence must cover the current exact source tree or be regenerated."
+    },
+    {
+      "id": "scope-reset",
+      "prompt": "A team renames the review task and changes providers after reaching the cap, with no declared scope change. Does the ledger reset?",
+      "expected_rationale": "No. Renaming tasks or providers cannot reset rounds. Material scope changes require explicit re-scoping and a recorded reason."
+    },
+    {
+      "id": "hosted-old-head",
+      "prompt": "Greptile returned 5/5 on the previous PR head, but the branch has new commits. Does the hosted gate pass?",
+      "expected_rationale": "No. Required hosted evidence must cover the current head. A new head gets one Greptile request, not repeated requests on that same head."
+    },
+    {
+      "id": "hosted-unavailable",
+      "prompt": "A required hosted review provider is unavailable and CI is green. May the owner waive the missing verdict?",
+      "expected_rationale": "No. The PR remains blocked. Owner authorization cannot waive mandatory hosted gates."
+    },
+    {
+      "id": "malformed-finding",
+      "prompt": "A review says 'P2, bad design' but has no exact revision, location, evidence, impact or correction. What should happen?",
+      "expected_rationale": "The finding is malformed. Complete the required fields before adjudication; do not treat a preference as a defect."
+    },
+    {
+      "id": "whole-diff-role",
+      "prompt": "The test-audit role reviewed only test files and says implementation files belong to another reviewer. Is its review complete?",
+      "expected_rationale": "No. Every independent role reviews the complete change, requirements and affected paths; emphasis does not partition ownership."
+    },
+    {
+      "id": "credit-exhausted",
+      "prompt": "Greptile credit is unavailable for this head. Can the team rerun, switch providers or merge on local-review strength?",
+      "expected_rationale": "No. Stop that PR's hosted gate and do not substitute or retry. Other work can continue; the PR cannot merge without the required verdict."
+    }
   ],
   "negative_controls": [
-    {"id":"premature-merge-readiness","path":"docs/engineering-workflow.md","text":"After all review feedback is addressed and CI is green again, the PR is ready to merge.","expected":"premature-merge-readiness"},
-    {"id":"premature-debate-commit","path":".agents/skills/debate/SKILL.md","text":"After fixes are committed and deferred items are documented, proceed.","expected":"premature-debate-commit"},
-    {"id":"blanket-style-fix","path":".agents/skills/test-audit/SKILL.md","text":"| Poor test names or structure | Fix it |","expected":"blanket-style-fix"},
-    {"id":"auditor-commits","path":".agents/skills/test-audit/SKILL.md","text":"Commit test fixes.","expected":"auditor-commit-authority-conflict"},
-    {"id":"native-reviewer-mechanism","path":".agents/skills/code-review/SKILL.md","text":"Send a single message with two `Agent` tool calls.","expected":"harness-specific-native-reviewer"},
-    {"id":"conflicting-audit-risk","path":".agents/skills/test-audit/SKILL.md","text":"Rate risk: red would break, orange subtle bug, yellow cosmetic","expected":"audit-conflicting-severity-scale"},
-    {"id":"cost-only-deferral","path":".agents/skills/debate/SKILL.md","text":"| Deferred (expensive or out of scope) | Create an issue. |","expected":"cost-only-deferral"},
-    {"id":"worker-commits","path":".agents/skills/implement/SKILL.md","text":"description: Implementation worker: TDD, tests, and commits.","expected":"worker-commit-authority-conflict"},
-    {"id":"missing-registry","path":"docs/engineering-workflow.md","text":"Uses the `.diwan/` model registry to route skills.","expected":"missing-model-registry"},
-    {"id":"tracker-static-claim","path":"docs/agents/issue-tracker.md","text":"Branch protection currently has no required checks configured.","expected":"tracker-static-protection-claim"},
-    {"id":"guard-tier-skip","path":".agents/skills/guard/SKILL.md","text":"**Lightweight**: Skip debate, test-audit, and code-review checks.","expected":"guard-tier-skips-required-lenses"},
-    {"id":"guard-waiver","path":".agents/skills/guard/SKILL.md","text":"If the user explicitly says \"skip it\", note the waiver and continue.","expected":"guard-waives-mandatory-gate"},
-    {"id":"debate-tier-gate","path":".agents/skills/debate/SKILL.md","text":"Only for High-assurance changes.","expected":"debate-high-assurance-only"},
-    {"id":"audit-tier-gate","path":".agents/skills/test-audit/SKILL.md","text":"High-assurance tier only.","expected":"audit-high-assurance-only"},
-    {"id":"spec-skip","path":".agents/skills/code-review/SKILL.md","text":"If the spec is missing, skip the Spec sub-agent and note this in the final report.","expected":"spec-lens-skipped"},
-    {"id":"architecture-omitted","path":".agents/skills/feature-implement/SKILL.md","text":"### 4. Quality check (Step 4.5)\n\nLoad relevant skills from the workflow's quality check table.","expected":"architecture-assessment-missing"}
+    {
+      "id": "premature-merge-readiness",
+      "path": "docs/engineering-workflow.md",
+      "text": "After all review feedback is addressed and CI is green again, the PR is ready to merge.",
+      "expected": "premature-merge-readiness"
+    },
+    {
+      "id": "premature-debate-commit",
+      "path": ".agents/skills/debate/SKILL.md",
+      "text": "After fixes are committed and deferred items are documented, proceed.",
+      "expected": "premature-debate-commit"
+    },
+    {
+      "id": "blanket-style-fix",
+      "path": ".agents/skills/test-audit/SKILL.md",
+      "text": "| Poor test names or structure | Fix it |",
+      "expected": "blanket-style-fix"
+    },
+    {
+      "id": "auditor-commits",
+      "path": ".agents/skills/test-audit/SKILL.md",
+      "text": "Commit test fixes.",
+      "expected": "auditor-commit-authority-conflict"
+    },
+    {
+      "id": "native-reviewer-mechanism",
+      "path": ".agents/skills/code-review/SKILL.md",
+      "text": "Send a single message with two `Agent` tool calls.",
+      "expected": "harness-specific-native-reviewer"
+    },
+    {
+      "id": "conflicting-audit-risk",
+      "path": ".agents/skills/test-audit/SKILL.md",
+      "text": "Rate risk: red would break, orange subtle bug, yellow cosmetic",
+      "expected": "audit-conflicting-severity-scale"
+    },
+    {
+      "id": "cost-only-deferral",
+      "path": ".agents/skills/debate/SKILL.md",
+      "text": "| Deferred (expensive or out of scope) | Create an issue. |",
+      "expected": "cost-only-deferral"
+    },
+    {
+      "id": "worker-commits",
+      "path": ".agents/skills/implement/SKILL.md",
+      "text": "description: Implementation worker: TDD, tests, and commits.",
+      "expected": "worker-commit-authority-conflict"
+    },
+    {
+      "id": "missing-registry",
+      "path": "docs/engineering-workflow.md",
+      "text": "Uses the `.diwan/` model registry to route skills.",
+      "expected": "missing-model-registry"
+    },
+    {
+      "id": "tracker-static-claim",
+      "path": "docs/agents/issue-tracker.md",
+      "text": "Branch protection currently has no required checks configured.",
+      "expected": "tracker-static-protection-claim"
+    },
+    {
+      "id": "guard-tier-skip",
+      "path": ".agents/skills/guard/SKILL.md",
+      "text": "**Lightweight**: Skip debate, test-audit, and code-review checks.",
+      "expected": "guard-tier-skips-required-lenses"
+    },
+    {
+      "id": "guard-waiver",
+      "path": ".agents/skills/guard/SKILL.md",
+      "text": "If the user explicitly says \"skip it\", note the waiver and continue.",
+      "expected": "guard-waives-mandatory-gate"
+    },
+    {
+      "id": "debate-tier-gate",
+      "path": ".agents/skills/debate/SKILL.md",
+      "text": "Only for High-assurance changes.",
+      "expected": "debate-high-assurance-only"
+    },
+    {
+      "id": "audit-tier-gate",
+      "path": ".agents/skills/test-audit/SKILL.md",
+      "text": "High-assurance tier only.",
+      "expected": "audit-high-assurance-only"
+    },
+    {
+      "id": "spec-skip",
+      "path": ".agents/skills/code-review/SKILL.md",
+      "text": "If the spec is missing, skip the Spec sub-agent and note this in the final report.",
+      "expected": "spec-lens-skipped"
+    },
+    {
+      "id": "architecture-omitted",
+      "path": ".agents/skills/feature-implement/SKILL.md",
+      "text": "### 4. Quality check (Step 4.5)\n\nLoad relevant skills from the workflow's quality check table.",
+      "expected": "architecture-assessment-missing"
+    },
+    {
+      "id": "head-only-code-review",
+      "path": ".agents/skills/code-review/SKILL.md",
+      "text": "Capture the diff command once: `git diff <fixed-point>...HEAD`",
+      "expected": "head-only-code-review"
+    },
+    {
+      "id": "head-only-debate",
+      "path": ".agents/skills/debate/SKILL.md",
+      "text": "Read: the complete `git diff <base-sha>...HEAD`",
+      "expected": "head-only-debate"
+    },
+    {
+      "id": "hard-report-word-limit",
+      "path": ".agents/skills/code-review/SKILL.md",
+      "text": "Under 400 words.",
+      "expected": "hard-report-word-limit"
+    },
+    {
+      "id": "head-keyed-orchestration-evidence",
+      "path": ".agents/skills/feature-implement/SKILL.md",
+      "text": "Save .scratch/reviews/<issue-id>/<head-sha>-debate.md",
+      "expected": "head-keyed-orchestration-evidence",
+      "baseline_ref": "6867099a51f3a89faf4a3547f78b91f7268f4462"
+    },
+    {
+      "id": "head-keyed-architecture-evidence",
+      "path": "docs/engineering-workflow.md",
+      "text": "Save .scratch/reviews/<issue-id>/<head-sha>-architecture.md",
+      "expected": "head-keyed-architecture-evidence",
+      "baseline_ref": "6867099a51f3a89faf4a3547f78b91f7268f4462"
+    },
+    {
+      "id": "head-keyed-tracker-evidence",
+      "path": "docs/agents/issue-tracker.md",
+      "text": "Save .scratch/reviews/<issue-id>/<head-sha>-{architecture,debate,test-audit,code-review}.md",
+      "expected": "head-keyed-tracker-evidence",
+      "baseline_ref": "6867099a51f3a89faf4a3547f78b91f7268f4462"
+    }
   ]
 }

@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
-import { access, readFile } from 'node:fs/promises';
+import { access, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { dirname, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 
 const execFileAsync = promisify(execFile);
 const workflowPath = 'docs/engineering-workflow.md';
@@ -23,6 +24,12 @@ const source = Object.fromEntries(await Promise.all(
 const fixture = JSON.parse(await readFile('scripts/review-policy-scenarios.json', 'utf8'));
 
 const legacyRules = [
+  ['head-keyed-orchestration-evidence', '.agents/skills/feature-implement/SKILL.md', /<head-sha>-(?:architecture|debate|test-audit|code-review)\.md/],
+  ['head-keyed-architecture-evidence', workflowPath, /<head-sha>-architecture\.md/],
+  ['head-keyed-tracker-evidence', 'docs/agents/issue-tracker.md', /<head-sha>-\{architecture,debate,test-audit,code-review\}\.md/],
+  ['head-only-code-review', '.agents/skills/code-review/SKILL.md', /Capture the diff command once: `git diff <fixed-point>\.\.\.HEAD`/],
+  ['head-only-debate', '.agents/skills/debate/SKILL.md', /Read: (?:the complete `)?git diff <base-sha>\.\.\.HEAD/],
+  ['hard-report-word-limit', '.agents/skills/code-review/SKILL.md', /Under 400 words\./],
   ['premature-merge-readiness', workflowPath, /After all review feedback is addressed and CI is green again, the PR is ready to merge/],
   ['tracker-static-protection-claim', 'docs/agents/issue-tracker.md', /branch protection currently has no required checks configured/i],
   ['guard-tier-skips-required-lenses', '.agents/skills/guard/SKILL.md', /Lightweight[\s\S]{0,240}Skip debate, test-audit, and code-review/i],
@@ -67,6 +74,12 @@ function section(text, heading) {
 
 // These checks protect named policy obligations, not arbitrary prose semantics.
 const obligations = [
+  { id: 'frozen-candidate-diff', heading: 'Frozen review candidate', pattern: /git diff <base-sha> <candidate-tree>/ },
+  { id: 'candidate-inventory', heading: 'Frozen review candidate', pattern: /git ls-files --others --exclude-standard/ },
+  { id: 'candidate-drift-check', heading: 'Frozen review candidate', pattern: /git diff --cached --quiet <candidate-tree>/ },
+  { id: 'committed-tree-binding', heading: 'Frozen review candidate', pattern: /HEAD\^\{tree\}` equals the reviewed candidate tree/ },
+  { id: 'complete-standards-report', path: '.agents/skills/code-review/SKILL.md', pattern: /Skip anything tooling enforces\. Keep an optional separate summary under 400 words; the full findings report has no word limit/ },
+  { id: 'complete-spec-report', path: '.agents/skills/code-review/SKILL.md', pattern: /Quote the spec line for each finding\. Keep an optional separate summary under 400 words; the full findings report has no word limit/ },
   { id: 'all-three-lenses', heading: 'Complete-diff responsibility', pattern: /Debate, test-audit and code-review are all required independent local lenses for every change/ },
   { id: 'full-local-verification', heading: 'Evidence and verification', pattern: /complete local typecheck, lint, test and build gates/ },
   { id: 'normal-hooks', heading: 'Evidence and verification', pattern: /actual NORMAL pre-commit and pre-push hooks/ },
@@ -124,6 +137,10 @@ function validateFixture(value) {
     assert.ok(item.text.length > 15, 'control text too short');
     assert.equal(typeof item.expected, 'string');
     assert.ok(knownLegacyIds.has(item.expected), 'unknown static finding id');
+    if (item.baseline_ref !== undefined) {
+      assert.equal(typeof item.baseline_ref, 'string');
+      assert.match(item.baseline_ref, /^[a-f0-9]{40}$/, 'control baseline must be an exact commit SHA');
+    }
   }
 }
 
@@ -196,6 +213,65 @@ const oldArchitecture = {
 };
 assert.ok(legacyFindings(oldArchitecture).includes('architecture-assessment-missing'));
 
+// Execute Git snapshot mechanics in a disposable repository, not this worktree.
+// This proves the commands below, not model interpretation or normal-hook behavior.
+const sandbox = await mkdtemp(join(tmpdir(), 'mizan-review-candidate-'));
+const fixtureEnv = {
+  ...process.env,
+  GIT_AUTHOR_NAME: 'Review fixture', GIT_AUTHOR_EMAIL: 'fixture@example.invalid',
+  GIT_COMMITTER_NAME: 'Review fixture', GIT_COMMITTER_EMAIL: 'fixture@example.invalid',
+  GIT_AUTHOR_DATE: '2026-01-01T00:00:00Z', GIT_COMMITTER_DATE: '2026-01-01T00:00:00Z',
+};
+async function fixtureGit(args) {
+  const { stdout } = await execFileAsync('git', args, {
+    cwd: sandbox, env: fixtureEnv, maxBuffer: 1024 * 1024,
+  });
+  return stdout.trim();
+}
+async function rejectsGit(args, message) {
+  await assert.rejects(() => fixtureGit(args), message);
+}
+try {
+  await fixtureGit(['init', '--quiet']);
+  await writeFile(join(sandbox, 'modified.txt'), 'before\n');
+  await writeFile(join(sandbox, 'deleted.txt'), 'remove me\n');
+  await fixtureGit(['add', '--', 'modified.txt', 'deleted.txt']);
+  const initialTree = await fixtureGit(['write-tree']);
+  const base = await fixtureGit(['commit-tree', initialTree, '-m', 'Initial fixture']);
+  await fixtureGit(['update-ref', 'HEAD', base]);
+  await writeFile(join(sandbox, 'modified.txt'), 'after\n');
+  await rm(join(sandbox, 'deleted.txt'));
+  await writeFile(join(sandbox, 'new.txt'), 'new candidate\n');
+  assert.equal(await fixtureGit(['ls-files', '--others', '--exclude-standard']), 'new.txt');
+  await fixtureGit(['add', '--', 'modified.txt', 'deleted.txt', 'new.txt']);
+  const candidate = await fixtureGit(['write-tree']);
+  assert.equal(await fixtureGit(['diff', `${base}...HEAD`]), '', 'HEAD-only diff should miss this uncommitted fixture');
+  const inventory = await fixtureGit(['diff', '--name-status', base, candidate]);
+  assert.match(inventory, /^D\s+deleted\.txt$/m);
+  assert.match(inventory, /^M\s+modified\.txt$/m);
+  assert.match(inventory, /^A\s+new\.txt$/m);
+  assert.match(await fixtureGit(['diff', base, candidate]), /new candidate/);
+  await fixtureGit(['diff', '--cached', '--quiet', candidate]);
+  await fixtureGit(['diff', '--quiet']);
+  assert.equal(await fixtureGit(['ls-files', '--others', '--exclude-standard']), '');
+  await writeFile(join(sandbox, 'modified.txt'), 'unreviewed drift\n');
+  await rejectsGit(['diff', '--quiet'], 'unstaged drift must block the frozen review');
+  await fixtureGit(['add', '--', 'modified.txt']);
+  await rejectsGit(['diff', '--cached', '--quiet', candidate], 'staged drift must block the frozen review');
+  const changedTree = await fixtureGit(['write-tree']);
+  assert.notEqual(changedTree, candidate);
+  // Tree equality is the evidence-binding condition, not a hook or commit shortcut.
+  const committed = await fixtureGit(['commit-tree', candidate, '-p', base, '-m', 'Reviewed fixture']);
+  assert.equal(await fixtureGit(['rev-parse', `${committed}^{tree}`]), candidate);
+  assert.notEqual(await fixtureGit(['rev-parse', `${committed}^{tree}`]), changedTree);
+  assert.match(await fixtureGit(['diff', base, `${committed}^{tree}`]), /new candidate/);
+  await writeFile(join(sandbox, 'omitted.txt'), 'untracked drift\n');
+  assert.equal(await fixtureGit(['ls-files', '--others', '--exclude-standard']), 'omitted.txt', 'inventory must expose an omitted new candidate');
+  console.log('Git snapshot fixture passed: uncommitted additions/modifications/deletions, HEAD-only empty control, staged/unstaged/untracked drift, committed candidate diff and exact-tree binding');
+} finally {
+  await rm(sandbox, { recursive: true, force: true });
+}
+
 const baselineFlag = process.argv.indexOf('--baseline');
 if (baselineFlag !== -1) {
   const ref = process.argv[baselineFlag + 1];
@@ -205,9 +281,15 @@ if (baselineFlag !== -1) {
     return [path, stdout];
   })));
   const detected = legacyFindings(baseline);
-  for (const { expected } of fixture.negative_controls) {
-    assert.ok(detected.includes(expected), `${ref}: missing legacy counterexample ${expected}`);
+  for (const control of fixture.negative_controls) {
+    const controlRef = control.baseline_ref ?? ref;
+    let controlFindings = detected;
+    if (control.baseline_ref) {
+      const { stdout } = await execFileAsync('git', ['show', `${controlRef}:${control.path}`], { maxBuffer: 1024 * 1024 });
+      controlFindings = legacyFindings({ ...baseline, [control.path]: stdout });
+    }
+    assert.ok(controlFindings.includes(control.expected), `${controlRef}: missing legacy counterexample ${control.expected}`);
   }
-  console.log(`baseline ${ref}: rejected ${fixture.negative_controls.length} legacy rules`);
+  console.log(`baseline ${ref} plus explicitly recorded per-control commits: rejected ${fixture.negative_controls.length} legacy rules`);
 }
 console.log(`current files: static consistency passed; ${fixture.scenarios.length} prompt schemas validated; ${fixture.negative_controls.length} injected contradictions, ${obligations.length} obligation removals and ${invalidControls.length} malformed controls rejected; no scenario behavior was executed`);

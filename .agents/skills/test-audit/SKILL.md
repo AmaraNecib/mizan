@@ -12,7 +12,7 @@ Use the [canonical engineering review policy](../../../docs/engineering-workflow
 The caller (feature-implement) provides:
 - **base SHA** — the merge-base commit to diff against
 - **issue ID** — for the evidence file path
-- **head SHA** — current HEAD, for the evidence file path
+- **HEAD and candidate tree** — current commit and frozen review tree; use the tree for uncommitted evidence paths
 
 ## When to run
 
@@ -22,7 +22,7 @@ Run for every change after debate and before final local verification and code-r
 
 ### 1. Determine what to audit
 
-Identify test files, related implementation and the complete diff. Do not restrict reviewers to test paths; each role reads all changed files and requirements.
+Use the canonical frozen review candidate procedure: receive the resolved base SHA, HEAD, candidate tree and intended-path inventory. Inspect `git diff <base-sha> <candidate-tree>` and its full path list, including uncommitted additions and deletions. Verify the index matches the tree, no unstaged source changes exist and the untracked inventory omits no candidate. Repeat those checks after reading. Do not use a HEAD-only diff. Identify test files and related implementation; each role reads all changed files and requirements, not just test paths.
 
 ### 2. Launch all 3 agents in parallel
 
@@ -71,7 +71,7 @@ Collect all outputs.
 
 Reviewers return findings and evidence to the lifecycle owner; they do not edit or commit fixes. The owner adjudicates each claim, assigns accepted fixes to the implementation worker, verifies current-source proof and owns commits through the applicable normal gates.
 
-Save findings to `.scratch/reviews/<issue-id>/<head-sha>-test-audit.md`.
+Save findings to `.scratch/reviews/<issue-id>/<candidate-tree>-test-audit.md` while uncommitted. Bind to the eventual commit SHA only after exact tree equality under the canonical procedure; retain the original report.
 
 The caller (feature-implement) will publish a summary as a PR comment after
 the PR is opened.

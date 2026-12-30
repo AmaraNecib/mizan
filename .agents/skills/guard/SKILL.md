@@ -35,7 +35,9 @@ Run the actual NORMAL pre-push hook. Also verify the complete applicable local g
 
 ### Review evidence checks
 
-For each evidence file `.scratch/reviews/<issue-id>/<sha>-*.md`:
+For uncommitted review, validate the canonical frozen candidate tree, index, source and untracked-path inventory before and after checks. A report keyed by that tree is not a review of HEAD. After the normal-hook commit, require `git rev-parse HEAD^{tree}` to equal the reviewed tree exactly before creating a committed-SHA evidence binding; retain original reports and execution times. If source differs, run the applicable verification and independent re-review before push. Do not compare a tree ID as though it were a commit SHA.
+
+For committed evidence file `.scratch/reviews/<issue-id>/<sha>-*.md`:
 - Extract the SHA from the filename
 - Compare to current HEAD (`git rev-parse HEAD`)
 - If they match → evidence is valid for the current code

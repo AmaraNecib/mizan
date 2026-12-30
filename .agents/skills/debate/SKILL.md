@@ -12,7 +12,7 @@ Run two independent reviewer roles with opposing goals, then synthesize. Both in
 The caller (feature-implement) provides:
 - **base SHA** — the merge-base commit to diff against
 - **issue ID** — for the evidence file path
-- **head SHA** — current HEAD, for the evidence file path
+- **HEAD and candidate tree** — current commit and frozen review tree; use the tree for uncommitted evidence paths
 
 ## When to run
 
@@ -22,14 +22,13 @@ Run for every change after PR-scoped architecture assessment and before final lo
 
 ### 1. Launch both sub-agents in parallel
 
-Both agents read the same context: the diff between base SHA and HEAD, the
-full changed files, the issue/spec, and any design doc.
+Both agents receive the same resolved base SHA, HEAD, frozen candidate tree and intended-path inventory from the canonical frozen review candidate procedure. Review `git diff <base-sha> <candidate-tree>`, the full changed files, issue/spec and any design doc. Verify the frozen index and source state before and after reading. Do not use HEAD alone for uncommitted changes.
 
 **Critic task:**
 ```
 You are an independent critic. Find concrete flaws, risks, missing cases and design problems across the complete change.
 
-Read: the complete `git diff <base-sha>...HEAD`, every changed file, all requirements and the issue spec, plus `.scratch/implementation/<issue-id>-design.md` if it exists.
+Read: the complete `git diff <base-sha> <candidate-tree>`, every changed file, all requirements and the issue spec, plus `.scratch/implementation/<issue-id>-design.md` if it exists. Identify HEAD separately from the reviewed tree.
 
 Emphasize implementation risks, but do not omit findings outside that emphasis. Report each finding using the canonical policy's severity, exact tree, location, evidence, impact and correction.
 ```
@@ -38,7 +37,7 @@ Emphasize implementation risks, but do not omit findings outside that emphasis. 
 ```
 You are an independent defender. Identify correct behavior and defend design choices with concrete evidence.
 
-Read: the complete `git diff <base-sha>...HEAD`, every changed file, all requirements and the issue spec, plus `.scratch/implementation/<issue-id>-design.md` if it exists.
+Read: the complete `git diff <base-sha> <candidate-tree>`, every changed file, all requirements and the issue spec, plus `.scratch/implementation/<issue-id>-design.md` if it exists. Identify HEAD separately from the reviewed tree.
 
 Cite file paths and lines. Do not use confidence scores as adjudication.
 ```
@@ -68,7 +67,7 @@ For each deferred or dismissed finding, record the required evidence and rationa
 
 ### 6. Save evidence
 
-Save the full findings to `.scratch/reviews/<issue-id>/<head-sha>-debate.md`.
+Save the full findings to `.scratch/reviews/<issue-id>/<candidate-tree>-debate.md` while uncommitted. Bind to the eventual commit SHA only after exact tree equality under the canonical procedure; retain the original report.
 This file is used by guard to verify review completeness before push.
 
 The caller (feature-implement) will publish a summary as a PR comment after

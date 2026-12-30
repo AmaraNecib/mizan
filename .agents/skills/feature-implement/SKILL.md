@@ -41,24 +41,26 @@ proceeding to reviews.
 
 ### 4. Quality check and architecture assessment (Step 4.5)
 
-Before independent review, run `improve-codebase-architecture` against this PR's scope and affected paths. Save the concise assessment at `.scratch/reviews/<issue-id>/<head-sha>-architecture.md`; record demonstrated blockers and optional follow-ups. Do not run a whole-project assessment here, create owner-facing HTML unless requested, or expand scope for optional refactors. Then load only task-needed skills from the workflow's quality-check table (`codebase-design`, `diagnosing-bugs`, `domain-modeling`, `research`).
+Before architecture or independent readers start, follow the canonical frozen review candidate procedure. Record base SHA, HEAD, intended paths and `git write-tree`; pass `git diff <base-sha> <candidate-tree>` to every role. Keep readers on that unchanged tree. Store uncommitted evidence by candidate tree, not HEAD. After local gates and the normal-hook commit, bind evidence to the commit only if `HEAD^{tree}` exactly equals the reviewed tree.
+
+Before independent review, run `improve-codebase-architecture` against this PR's scope and affected paths. Save the concise assessment at `.scratch/reviews/<issue-id>/<candidate-tree>-architecture.md`; record demonstrated blockers and optional follow-ups. Do not run a whole-project assessment here, create owner-facing HTML unless requested, or expand scope for optional refactors. Then load only task-needed skills from the workflow's quality-check table (`codebase-design`, `diagnosing-bugs`, `domain-modeling`, `research`).
 
 ### 5. Debate (Step 4.75)
 
 Follow the [canonical engineering review policy](../../../docs/engineering-workflow.md#canonical-engineering-review-policy) for full-diff responsibility, findings and cycle limits.
 
 Load `debate` with resolved base SHA. Saves evidence to
-`.scratch/reviews/<issue-id>/<head-sha>-debate.md`.
+`.scratch/reviews/<issue-id>/<candidate-tree>-debate.md`.
 
 ### 6. Test audit (Step 4.9)
 
 Load `test-audit` with resolved base SHA. Saves evidence to
-`.scratch/reviews/<issue-id>/<head-sha>-test-audit.md`.
+`.scratch/reviews/<issue-id>/<candidate-tree>-test-audit.md`.
 
 ### 7. Code-review (Step 5.5)
 
 Run `code-review` against the complete diff, requirements and affected paths. Follow the [canonical engineering review policy](../../../docs/engineering-workflow.md#canonical-engineering-review-policy). Save output to
-`.scratch/reviews/<issue-id>/<head-sha>-code-review.md`.
+`.scratch/reviews/<issue-id>/<candidate-tree>-code-review.md`.
 
 ### 8. Guard pre-push
 

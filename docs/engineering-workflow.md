@@ -332,7 +332,7 @@ Issue #104 records the owner's approval of this policy and implementation. Repos
 
 ### Before independent review
 
-Run `improve-codebase-architecture` against the proposed PR scope and affected paths before independent review. Record a concise assessment at `.scratch/reviews/<issue-id>/<head-sha>-architecture.md` with reviewed paths, demonstrated blockers and out-of-scope opportunities. The skill's owner-facing HTML presentation applies when the owner asks for it; it is not required paperwork for each review.
+Run `improve-codebase-architecture` against the proposed PR scope and affected paths before independent review. Record a concise assessment at `.scratch/reviews/<issue-id>/<candidate-tree>-architecture.md` with reviewed paths, demonstrated blockers and out-of-scope opportunities. The skill's owner-facing HTML presentation applies when the owner asks for it; it is not required paperwork for each review.
 
 Fix demonstrated architecture blockers in scope. Track optional or out-of-scope refactors separately. Do not expand the PR or redesign public interfaces without approval. A whole-project architecture assessment is separate from this PR-scoped pass.
 
@@ -385,6 +385,18 @@ Keep a shared ledger in the evidence for the bounded change:
 | 3 | Final adjudication | List each required lens | Exact revision | Findings or none |
 
 Count one row per local review/debate round, not one row per reviewer. Record every required role for each started round; no round is complete while an independent role or its findings are missing.
+
+### Frozen review candidate
+
+Before architecture assessment and independent review, the lifecycle owner records the resolved merge-base, current HEAD and an explicit inventory of intended candidate paths, including new files and deletions. Inspect `git status --short` and `git ls-files --others --exclude-standard`; account for every reviewable path. Stage only the intended paths with `git add -- <paths>`. Never stage unrelated work to make a check pass. If unrelated changes cannot be isolated, stop and use an isolated checkout.
+
+Freeze the candidate with `git write-tree` and record the returned candidate tree ID. The complete review diff is `git diff <base-sha> <candidate-tree>`; obtain the path list with `git diff --name-status <base-sha> <candidate-tree>`. These two-endpoint commands include committed branch changes plus staged additions, modifications and deletions. A HEAD-only three-dot diff is not the candidate when implementation is uncommitted. Check emptiness on the frozen candidate diff, not HEAD alone. Even for an already committed change, pin its tree and resolved base once.
+
+Before starting readers and after each review or verification pass, check `git diff --cached --quiet <candidate-tree>` and `git diff --quiet`, and recheck the untracked-path inventory. Both diffs must exit zero and no untracked reviewable candidate may be omitted. No writer changes the candidate while readers are active. Any candidate change requires a new tree and affected current-source verification and independent review; it does not silently reset the shared cycle ledger.
+
+Every reviewer receives the same base, HEAD, candidate tree, full candidate diff command, inventory and requirements. Read full changed files and affected context from that unchanged checkout, or directly from the pinned tree with `git show <candidate-tree>:<path>`. For a deleted file inspect the base version. Store reports by candidate tree while uncommitted, identifying HEAD separately; do not label HEAD as the reviewed candidate.
+
+After applicable local gates, the lifecycle owner commits through the normal hook and verifies `git rev-parse HEAD^{tree}` equals the reviewed candidate tree. A hook or commit that changes source breaks that binding and requires the applicable verification and re-review before push. Only exact equality permits a committed-SHA evidence binding that preserves the original reviewed tree and execution time; differing source cannot be relabeled as current.
 
 ### Evidence and verification
 

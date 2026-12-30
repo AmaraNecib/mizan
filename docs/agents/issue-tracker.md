@@ -25,11 +25,13 @@ grilling tickets (`wayfinder:grilling` label). These are tracked as:
 
 The [canonical engineering review policy](../engineering-workflow.md#canonical-engineering-review-policy) defines review rules. Reviewers inspect the complete diff; evidence records each lens separately and names the exact reviewed tree.
 
-Architecture and independent review evidence are saved locally at:
+While the candidate is uncommitted, architecture and independent review evidence are saved locally by frozen candidate tree:
 
 ```text
-.scratch/reviews/<issue-id>/<head-sha>-{architecture,debate,test-audit,code-review}.md
+.scratch/reviews/<issue-id>/<candidate-tree>-{architecture,debate,test-audit,code-review}.md
 ```
+
+After the normal-hook commit, bind reports to its SHA only when its tree exactly matches the reviewed candidate. Preserve original tree-keyed reports and execution times. A different candidate at the same HEAD has a different evidence identity.
 
 Keep the three independent lens reports separate. The shared cycle ledger belongs in the issue's review evidence and records each required role per round.
 
