@@ -88,6 +88,25 @@ describe("runner safety and profile boundaries", () => {
     expect(sourceError).toMatchObject({ ruleId: "RUNNER.METADATA", message: "Fixture metadata is invalid." });
   });
 
+  it("attributes hostile selection proxy traps to profile selection", async () => {
+    const hostError = new Error("private_selection_secret");
+    const handlers: ProxyHandler<string[]>[] = [
+      { getPrototypeOf() { throw hostError; } },
+      { ownKeys() { throw hostError; } },
+    ];
+    let calls = 0;
+    const hostFixture = fixture(["source-facts"], () => { calls += 1; return completeSource(); });
+    for (const handler of handlers) {
+      const caught = await runConformance(hostFixture, new Proxy(["source-facts"], handler))
+        .catch((error: unknown) => error);
+      expect(caught).toMatchObject({ ruleId: "RUNNER.INVALID_PROFILE", message: "The selected contract profile is invalid." });
+      expect(caught instanceof ConformanceFailure).toBe(true);
+      expect(caught === hostError).toBe(false);
+      expect(String(caught).includes("private_selection_secret")).toBe(false);
+    }
+    expect(calls).toBe(0);
+  });
+
   it("omits arbitrary fixture names without invoking their getter", async () => {
     let nameReads = 0;
     const hostFixture = Object.defineProperties({}, {

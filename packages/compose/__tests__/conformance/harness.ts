@@ -95,6 +95,8 @@ function assertContract(condition: unknown, ruleId: SemanticRuleId): asserts con
 
 const now = 1_800_000_000_000;
 const acceptance = { consistency: "current" as const, maxAgeMs: 100 };
+const factsAcceptance = { consistency: "snapshot" as const, maxAgeMs: Number.MAX_SAFE_INTEGER };
+const outcomesAcceptance = { consistency: "snapshot" as const, maxAgeMs: 100 };
 const blueScope: Scope = Object.freeze({ workspace: "blue" });
 const redScope: Scope = Object.freeze({ workspace: "red" });
 const greenScope: Scope = Object.freeze({ workspace: "green" });
@@ -195,30 +197,68 @@ function validateComplete(source: Source<CanonicalContext>, raw: unknown, expect
   const assurance = record.assurance;
   if (typeof assurance !== "object" || assurance === null) fail("SOURCE.COMPLETENESS");
   const checkedAssurance = assurance as Record<string, unknown>;
-  if (checkedAssurance.consistency !== "current" || !Number.isSafeInteger(checkedAssurance.dataAsOf)) fail("SOURCE.COMPLETENESS");
-  if ((expected.startedAt - (checkedAssurance.dataAsOf as number)) < 0
-    || (expected.startedAt - (checkedAssurance.dataAsOf as number)) > acceptance.maxAgeMs) fail("OUTCOME.FRESHNESS");
+  if ((checkedAssurance.consistency !== "snapshot" && checkedAssurance.consistency !== "current")
+    || !Number.isSafeInteger(checkedAssurance.dataAsOf)) fail("SOURCE.COMPLETENESS");
+}
+
+async function validateCapturedFactOutcome(
+  source: Source<CanonicalContext>,
+  outcome: SourceOutcome,
+  expected: SourceQuery<CanonicalContext>,
+  ruleId: SemanticRuleId,
+): Promise<void> {
+  try {
+    await accept<CanonicalContext>({
+      contribution: source.contribution,
+      recognitionDomains: source.recognitionDomains,
+      resolve: () => outcome,
+    }, factsAcceptance).resolve(expected);
+  } catch {
+    fail(ruleId);
+  }
 }
 
 async function runSourceFacts(fixture: ConformanceFixture): Promise<void> {
-  const source = fixture.source({ kind: "facts", setup: freshSetup() });
+  const setup = freshSetup();
+  const original = fixture.source({ kind: "facts", setup });
+  const declaration = accept(original, factsAcceptance);
+  const receiver: Source<CanonicalContext> = Object.freeze({
+    contribution: original.contribution,
+    recognitionDomains: declaration.recognitionDomains,
+    resolve: original.resolve,
+  });
+  const source: Source<CanonicalContext> = {
+    contribution: receiver.contribution,
+    recognitionDomains: receiver.recognitionDomains,
+    resolve: async (current) => {
+      try {
+        const outcome = await receiver.resolve.call(receiver, current);
+        if (outcome.status === "complete") validateComplete(source, outcome, current);
+        await validateCapturedFactOutcome(source, outcome, current,
+          current.partitionKey === setup.partitionKey ? "SOURCE.COMPLETENESS" : "BINDING.PARTITION");
+        return outcome;
+      } catch (error) {
+        fail(semanticRule(error) ?? "SOURCE.FACTS");
+      }
+    },
+  };
   const factQuery = query();
   const raw = await source.resolve(factQuery);
   validateComplete(source, raw, factQuery);
-  const requests = makeAuthorizer(source);
+  const requests = makeAuthorizer(accept(source, factsAcceptance));
   const check = (subjectId = "alice", partitionKey = "tenant-a", scope: Scope = blueScope) =>
     requests.forContext({ subjectId, partitionKey, scope }).decide("records:read");
   assertContract((await check()).outcome === "allow", "FACTS.GRANT");
   assertContract((await check("alice", "tenant-a", redScope)).outcome === "deny", "FACTS.DENY_PRECEDENCE");
   assertContract((await check("alice", "tenant-a", greenScope)).outcome === "allow", "BINDING.SCOPE");
   assertContract((await check("bob")).outcome === "deny", "FACTS.SUBJECT_ISOLATION");
-  const bobEvidence = await source.resolve(query("bob"));
-  assertContract(bobEvidence.status === "complete" && bobEvidence.snapshot.facts.length === 0, "SOURCE.COMPLETE_EMPTY");
+  const bobQuery = query("bob");
+  const bobEvidence = await source.resolve(bobQuery);
+  validateComplete(source, bobEvidence, bobQuery);
+  assertContract(bobEvidence.snapshot.facts.length === 0, "SOURCE.COMPLETE_EMPTY");
   const partitionQuery = query("alice", "tenant-b");
   const partitionEvidence = await source.resolve(partitionQuery);
   if (partitionEvidence.status === "complete") validateComplete(source, partitionEvidence, partitionQuery);
-  else assertContract(partitionEvidence.status === "miss"
-    || (partitionEvidence.status === "unavailable" && typeof partitionEvidence.code === "string"), "BINDING.PARTITION");
   assertContract((await check("alice", "tenant-b")).outcome !== "allow", "BINDING.PARTITION");
   const unknown = await requests.forContext({ subjectId: "alice", partitionKey: "tenant-a", scope: blueScope })
     .decideDynamic({ action: "records:delete" });
@@ -228,26 +268,26 @@ async function runSourceFacts(fixture: ConformanceFixture): Promise<void> {
 async function runSourceOutcomes(fixture: ConformanceFixture): Promise<void> {
   const sourceFor = (kind: CanonicalSourceScenario["kind"]) => fixture.source({ kind, setup: freshSetup() });
   const missSource = sourceFor("miss");
-  const missResult = await accept(missSource, acceptance).resolve(query());
+  const missResult = await accept(missSource, outcomesAcceptance).resolve(query());
   assertContract(missResult.status === "miss", "SOURCE.OUTCOMES");
 
   const unavailableSource = sourceFor("unavailable");
-  const unavailableResult = await accept(unavailableSource, acceptance).resolve(query());
+  const unavailableResult = await accept(unavailableSource, outcomesAcceptance).resolve(query());
   assertContract(unavailableResult.status === "unavailable", "SOURCE.OUTCOMES");
 
   const emptySource = sourceFor("complete-empty");
-  const emptyResult = await accept(emptySource, acceptance).resolve(query());
+  const emptyResult = await accept(emptySource, outcomesAcceptance).resolve(query());
   assertContract(emptyResult.status === "complete" && emptyResult.selected[0]?.evidence.snapshot.facts.length === 0,
     "SOURCE.COMPLETE_EMPTY");
-  const emptyDecision = await makeAuthorizer(emptySource)
+  const emptyDecision = await makeAuthorizer(accept(emptySource, outcomesAcceptance))
     .forContext({ subjectId: "alice", partitionKey: "tenant-a", scope: blueScope }).decide("records:read");
   assertContract(emptyDecision.outcome === "deny" && emptyDecision.code === "no-applicable-grant", "SOURCE.COMPLETE_EMPTY");
 
-  const atMaximum = await makeAuthorizer(sourceFor("age-max"))
+  const atMaximum = await makeAuthorizer(accept(sourceFor("age-max"), outcomesAcceptance))
     .forContext({ subjectId: "alice", partitionKey: "tenant-a", scope: blueScope }).decide("records:read");
   assertContract(atMaximum.outcome === "allow", "OUTCOME.FRESHNESS");
   for (const kind of ["too-old", "future"] as const) {
-    const decision = await makeAuthorizer(sourceFor(kind))
+    const decision = await makeAuthorizer(accept(sourceFor(kind), outcomesAcceptance))
       .forContext({ subjectId: "alice", partitionKey: "tenant-a", scope: blueScope }).decide("records:read");
     assertContract(decision.outcome === "indeterminate" && decision.code === "assurance-unmet", "OUTCOME.FRESHNESS");
   }
@@ -311,8 +351,10 @@ function semanticRule(error: unknown): SemanticRuleId | undefined {
 
 export async function runConformance(fixtureValue: unknown, selectedValue: unknown): Promise<ConformanceReport> {
   let activeProfile: ContractProfile | undefined;
+  let inputRule: SemanticRuleId = "RUNNER.METADATA";
   try {
     const fixture = readFixture(fixtureValue);
+    inputRule = "RUNNER.INVALID_PROFILE";
     const selected = readSelection(selectedValue);
     const passed: AdapterProfile[] = [];
     const unsupported: ContractProfile[] = [];
@@ -338,7 +380,7 @@ export async function runConformance(fixtureValue: unknown, selectedValue: unkno
     const trustedRule = semanticRule(error);
     const fallback: SemanticRuleId = activeProfile === "source-outcomes" ? "SOURCE.OUTCOMES"
       : activeProfile === "source-facts" ? "SOURCE.FACTS"
-        : activeProfile !== undefined ? "RUNNER.INVALID_PROFILE" : "RUNNER.METADATA";
+        : activeProfile !== undefined ? "RUNNER.INVALID_PROFILE" : inputRule;
     throw new ConformanceFailure(trustedRule ?? fallback);
   }
 }
@@ -383,6 +425,13 @@ async function runComposition(): Promise<void> {
     { permission: "records:read", effect: "deny" },
   ])), acceptance);
   const merged = all({ grants: grant, denials: deny });
+  const mergedResult = await merged.resolve(currentQuery);
+  assertContract(mergedResult.status === "complete" && mergedResult.selected.length === 2
+    && mergedResult.selected.some(({ evidence }) => evidence.contribution === "grants"
+      && evidence.snapshot.facts.some((fact) => fact.permission === "records:read" && fact.effect === "grant"))
+    && mergedResult.selected.some(({ evidence }) => evidence.contribution === "denials"
+      && evidence.snapshot.facts.some((fact) => fact.permission === "records:read" && fact.effect === "deny")),
+    "PLAN.REQUIRED_CONTRIBUTOR");
   const missing = all({ grants: grant, absent: accept(syntheticSource("absent", () => ({ status: "miss" })), acceptance) });
   const offline = all({ grants: grant, unavailable: accept(syntheticSource("unavailable", () => ({ status: "unavailable", code: "offline" })), acceptance) });
   assertContract((await missing.resolve(currentQuery)).status === "miss", "PLAN.REQUIRED_CONTRIBUTOR");

@@ -26,7 +26,7 @@ function memoryFixture(): ConformanceFixture {
   };
 }
 
-function customReadOnlyFixture(): ConformanceFixture {
+function customReadOnlyFixture(consistency: "current" | "snapshot" = "current", factsDataAsOf = now): ConformanceFixture {
   return {
     supported: ["source-facts", "source-outcomes"],
     source: (scenario: CanonicalSourceScenario): Source<CanonicalContext> => ({
@@ -45,10 +45,10 @@ function customReadOnlyFixture(): ConformanceFixture {
           recognitionDomains: [],
           snapshot: { facts, knownActions: [] },
           assurance: {
-            consistency: "current",
+            consistency,
             dataAsOf: scenario.kind === "age-max" ? now - 100
               : scenario.kind === "too-old" ? now - 101
-                : scenario.kind === "future" ? now + 1 : now,
+                : scenario.kind === "future" ? now + 1 : scenario.kind === "facts" ? factsDataAsOf : now,
           },
         };
       },
@@ -74,7 +74,8 @@ function brokenFixture(name: string, defect: (outcome: Extract<SourceOutcome, { 
   };
 }
 
-function crossPartitionFixture(mode: "misbound" | "complete-empty" | "miss" | "malformed-unavailable"): NamedFixture {
+function crossPartitionFixture(mode: "misbound" | "complete-empty" | "miss" | "malformed-unavailable"
+  | "empty-unavailable" | "extra-unavailable" | "extra-miss" | "extra-complete"): NamedFixture {
   const base = customReadOnlyFixture();
   return {
     name: `cross-partition-${mode}`,
@@ -86,6 +87,9 @@ function crossPartitionFixture(mode: "misbound" | "complete-empty" | "miss" | "m
         resolve: async (query): Promise<SourceOutcome> => {
           if (query.partitionKey === scenario.setup.partitionKey) return source.resolve(query);
           if (mode === "miss") return { status: "miss" };
+          if (mode === "empty-unavailable") return { status: "unavailable", code: "" };
+          if (mode === "extra-unavailable") return { status: "unavailable", code: "offline", extra: true } as unknown as SourceOutcome;
+          if (mode === "extra-miss") return { status: "miss", extra: true } as unknown as SourceOutcome;
           if (mode === "malformed-unavailable") {
             return { status: "unavailable", code: undefined } as unknown as SourceOutcome;
           }
@@ -95,11 +99,34 @@ function crossPartitionFixture(mode: "misbound" | "complete-empty" | "miss" | "m
             context: { ...query.context, partitionKey: scenario.setup.partitionKey },
           });
           if (original.status !== "complete") return original;
-          return {
+          const outcome: SourceOutcome = {
             ...original,
             binding: { ...original.binding, partitionKey: mode === "misbound" ? scenario.setup.partitionKey : query.partitionKey },
             snapshot: { ...original.snapshot, facts: [] },
           };
+          return mode === "extra-complete" ? { ...outcome, extra: true } as unknown as SourceOutcome : outcome;
+        },
+      };
+    },
+  };
+}
+
+function malformedCapturedFixture(subjectId: string, occurrence: number, partitionKey?: string): NamedFixture {
+  const base = customReadOnlyFixture();
+  return {
+    name: `malformed-captured-${subjectId}-${occurrence}${partitionKey === undefined ? "" : `-${partitionKey}`}`,
+    supported: ["source-facts"],
+    source: (scenario) => {
+      const source = base.source(scenario);
+      let matchingCalls = 0;
+      return {
+        ...source,
+        resolve: async (query): Promise<SourceOutcome> => {
+          const outcome = await source.resolve(query);
+          const matches = query.subjectId === subjectId && (partitionKey === undefined || query.partitionKey === partitionKey);
+          if (matches) matchingCalls += 1;
+          return matches && matchingCalls === occurrence
+            ? { ...outcome, extra: true } as unknown as SourceOutcome : outcome;
         },
       };
     },
@@ -107,8 +134,15 @@ function crossPartitionFixture(mode: "misbound" | "complete-empty" | "miss" | "m
 }
 
 const brokenCases: readonly { fixture: NamedFixture; ruleId: SemanticRuleId }[] = [
+  { fixture: malformedCapturedFixture("alice", 1), ruleId: "SOURCE.COMPLETENESS" },
+  { fixture: malformedCapturedFixture("bob", 2), ruleId: "SOURCE.COMPLETENESS" },
+  { fixture: malformedCapturedFixture("alice", 2, "tenant-b"), ruleId: "BINDING.PARTITION" },
   { fixture: crossPartitionFixture("misbound"), ruleId: "BINDING.PARTITION" },
   { fixture: crossPartitionFixture("malformed-unavailable"), ruleId: "BINDING.PARTITION" },
+  { fixture: crossPartitionFixture("empty-unavailable"), ruleId: "BINDING.PARTITION" },
+  { fixture: crossPartitionFixture("extra-unavailable"), ruleId: "BINDING.PARTITION" },
+  { fixture: crossPartitionFixture("extra-miss"), ruleId: "BINDING.PARTITION" },
+  { fixture: crossPartitionFixture("extra-complete"), ruleId: "BINDING.PARTITION" },
   {
     fixture: brokenFixture("wrong-subject-binding", (outcome) => ({
       ...outcome, binding: { ...outcome.binding, subjectId: "mallory" },
@@ -150,12 +184,6 @@ const brokenCases: readonly { fixture: NamedFixture; ruleId: SemanticRuleId }[] 
       ...outcome, snapshot: { ...outcome.snapshot, facts: outcome.snapshot.facts.filter((fact) => fact.effect !== "deny") },
     })),
     ruleId: "FACTS.DENY_PRECEDENCE",
-  },
-  {
-    fixture: brokenFixture("stale-evidence", (outcome) => ({
-      ...outcome, assurance: { ...outcome.assurance, dataAsOf: now - 101 },
-    })),
-    ruleId: "OUTCOME.FRESHNESS",
   },
   {
     fixture: brokenFixture("subject-leak", (outcome, subjectId) => subjectId === "bob" ? {
@@ -203,6 +231,37 @@ describe("source conformance profiles", () => {
     expect(report.unsupported).toEqual(["cache", "revocation", "management", "import"]);
   });
 
+  it("checks snapshot-consistent facts without selecting freshness", async () => {
+    const report = await runConformance(customReadOnlyFixture("snapshot", now - 1_000), ["source-facts"]);
+    expect(report.passed).toEqual(["source-facts"]);
+  });
+
+  it("checks snapshot-consistent outcomes alone and alongside facts", async () => {
+    for (const selected of [["source-outcomes"], ["source-facts", "source-outcomes"]] as const) {
+      const report = await runConformance(customReadOnlyFixture("snapshot"), selected);
+      expect(report.passed).toEqual(selected);
+    }
+  });
+
+  it("rejects stale age-max evidence when the outcome contract is selected", async () => {
+    const base = customReadOnlyFixture();
+    const stale: ConformanceFixture = {
+      supported: ["source-outcomes"],
+      source: (scenario) => {
+        const source = base.source(scenario);
+        return {
+          ...source,
+          resolve: async (query): Promise<SourceOutcome> => {
+            const outcome = await source.resolve(query);
+            return scenario.kind === "age-max" && outcome.status === "complete"
+              ? { ...outcome, assurance: { ...outcome.assurance, dataAsOf: now - 101 } } : outcome;
+          },
+        };
+      },
+    };
+    await expect(runConformance(stale, ["source-outcomes"])).rejects.toMatchObject({ ruleId: "OUTCOME.FRESHNESS" });
+  });
+
   it("marks an unsupported-only matrix as unsupported, not passed", async () => {
     const report = await runConformance(memoryFixture(), ["source-outcomes", "cache"]);
     expect(report.status).toBe("unsupported");
@@ -217,6 +276,27 @@ describe("source conformance profiles", () => {
       expect(report.passed).toEqual(["source-facts"]);
     });
   }
+
+  it("invokes fixture resolvers with the canonical frozen Source receiver", async () => {
+    const base = customReadOnlyFixture();
+    const fixture: ConformanceFixture = {
+      supported: ["source-facts"],
+      source: (scenario) => {
+        const original = base.source(scenario);
+        return {
+          ...original,
+          resolve(query) {
+            if (!Object.isFrozen(this) || !Object.isFrozen(this.recognitionDomains)) {
+              return { status: "unavailable", code: "wrong-receiver" };
+            }
+            return original.resolve(query);
+          },
+        };
+      },
+    };
+    const report = await runConformance(fixture, ["source-facts"]);
+    expect(report.status).toBe("passed");
+  });
 
   it("isolates scenario queries and setup from a mutating fixture factory", async () => {
     const base = customReadOnlyFixture();
