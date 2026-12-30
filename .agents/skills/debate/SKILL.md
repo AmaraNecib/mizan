@@ -5,7 +5,7 @@ description: "Run an adversarial review with critic + defender sub-agents on an 
 
 # Debate — Adversarial Review (Critic + Defender)
 
-Run two parallel reviewer sub-agents with opposing goals, then synthesize.
+Run two independent reviewer roles with opposing goals, then synthesize. Both inspect the complete diff, requirements and affected paths. Follow the [canonical engineering review policy](../../../docs/engineering-workflow.md#canonical-engineering-review-policy) for finding severity, evidence, disposition and the shared cycle cap.
 
 ## Parameters
 
@@ -16,8 +16,7 @@ The caller (feature-implement) provides:
 
 ## When to run
 
-After implementation is complete but before local verification and code-review.
-Only for High-assurance changes (authz core, permissions, denial, security).
+Run for every change after PR-scoped architecture assessment and before final local verification and code-review. Both roles inspect the complete change.
 
 ## How to run
 
@@ -28,31 +27,20 @@ full changed files, the issue/spec, and any design doc.
 
 **Critic task:**
 ```
-You are a HARSH CRITIC. Find every flaw, risk, over-engineering, missing edge
-case, and design problem. Score each 1-10 (1=minor nit, 10=must-fix blocker).
-Be ruthless.
+You are an independent critic. Find concrete flaws, risks, missing cases and design problems across the complete change.
 
-Read: git diff <base-sha>...HEAD -- packages/,
-      full changed files, the issue spec,
-      .scratch/implementation/<issue-id>-design.md if it exists.
+Read: the complete `git diff <base-sha>...HEAD`, every changed file, all requirements and the issue spec, plus `.scratch/implementation/<issue-id>-design.md` if it exists.
 
-Note: Test quality is evaluated separately by the test-audit skill.
-Focus this review on the implementation code itself.
-
-Report each finding with: severity, location (file:line), explanation.
+Emphasize implementation risks, but do not omit findings outside that emphasis. Report each finding using the canonical policy's severity, exact tree, location, evidence, impact and correction.
 ```
 
 **Defender task:**
 ```
-You are a CHARITABLE DEFENDER. Argue FOR the implementation. Find what it does
-RIGHT. Defend every design decision. Show why the complexity is justified.
+You are an independent defender. Identify correct behavior and defend design choices with concrete evidence.
 
-Read: git diff <base-sha>...HEAD -- packages/,
-      full changed files, the issue spec,
-      .scratch/implementation/<issue-id>-design.md if it exists.
+Read: the complete `git diff <base-sha>...HEAD`, every changed file, all requirements and the issue spec, plus `.scratch/implementation/<issue-id>-design.md` if it exists.
 
-Cite file paths and line numbers. Give a confidence score (1-10) for each
-defense.
+Cite file paths and lines. Do not use confidence scores as adjudication.
 ```
 
 ### 2. Wait for both to finish
@@ -61,30 +49,20 @@ Collect both outputs.
 
 ### 3. Synthesize
 
-Go through each critic finding and classify:
-
-| Finding severity | In scope? | Action |
-|---|---|---|
-| Blocker (8-10) | Yes | **Fix it** — regardless of cost |
-| Major (5-7) | Yes | **Fix it** |
-| Minor (1-4) | Cheap to fix | **Fix it** |
-| Minor (1-4) | Expensive to fix | **Create issue, defer** |
-| Any | Out of scope | **Create issue, document in PR** |
-| Any | Defender disproved (false alarm) | **Dismiss** — note in PR it was considered |
+Apply the canonical engineering review policy in `docs/engineering-workflow.md`. P0/P1 findings cannot be deferred. The parent verifies findings and records fix, dismiss or defer with evidence and rationale. Do not defer P0/P1 or in-scope P2 findings. A defender argument does not dismiss a finding without evidence.
 
 ### 4. Apply fixes
 
-Fix all items classified as "Fix it" above. Commit fixes.
+The lifecycle owner assigns accepted fixes to the implementation worker, verifies the result and obtains the required current-source reviews. Commit only through the lifecycle owner after the applicable verification gates; a reviewer does not commit fixes.
 
 ### 5. Document remaining items
 
-For everything deferred or dismissed, each non-dismissed item needs a path
-forward — either a fix now, a GitHub issue, or a wisdom entry.
+For each deferred or dismissed finding, record the required evidence and rationale. P2 deferral requires an out-of-scope finding, safe merged behavior and a linked issue.
 
 | Decision | Required action |
 |----------|----------------|
-| Fixed | Committed — no further action |
-| Deferred (expensive or out of scope) | **Create a GitHub issue.** Reference it in the PR. |
+| Fixed | Record the correction and verified current-source evidence; lifecycle gates still apply. |
+| Deferred under the canonical policy | Record the allowed scope, safety evidence and rationale; link the tracking issue required by that policy. Cost alone never permits deferring an in-scope P2. |
 | Dismissed (false alarm) | Note in PR that it was considered and dismissed. |
 | Pattern worth remembering | **Write to `.agents/wisdom/`** using capture-wisdom. |
 
@@ -98,4 +76,4 @@ the PR is opened.
 
 ### 7. Proceed
 
-After fixes are committed and deferred items are documented, proceed.
+Proceed when the lifecycle owner has assigned accepted fixes, verified their evidence and obtained the required current-source re-review. The owner commits only at the applicable gated point in the lifecycle; completing this debate does not authorize an early commit.

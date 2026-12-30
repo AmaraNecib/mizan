@@ -18,15 +18,7 @@ Do not skip or reorder these steps.
 
 ### 1. Tier and base SHA
 
-**Select review tier:**
-
-| Tier | When |
-|------|------|
-| **Lightweight** | Truly non-reviewable files only (.gitignore, LICENSE, scratch) |
-| **Standard** | Code, CI, workflow, config, skills |
-| **High-assurance** | Authz core, permissions, denial, security |
-
-Record the tier. Pass it to `guard`.
+Record the review tier and base SHA. All changes require independent `debate`, `test-audit` and `code-review` lenses. A tier may add scrutiny but never removes a lens. Pass the tier and evidence SHA to `guard`.
 
 **Resolve base commit once:**
 
@@ -40,31 +32,32 @@ Record the tier. Pass it to `guard`.
 
 ### 2. Implement (Step 4)
 
-Load `implement` skill. It handles TDD, tests, commits.
+Load `implement` for TDD and focused tests. The lifecycle owner retains architecture assessment, review and commit orchestration.
 
 ### 3. Guard pre-review (Step 4.5)
 
 Run `guard` Phase 1 (pre-commit) to confirm everything compiles before
 proceeding to reviews.
 
-### 4. Quality check (Step 4.5)
+### 4. Quality check and architecture assessment (Step 4.5)
 
-Load relevant skills from the workflow's quality check table (`codebase-design`,
-`diagnosing-bugs`, `domain-modeling`, `research`).
+Before independent review, run `improve-codebase-architecture` against this PR's scope and affected paths. Save the concise assessment at `.scratch/reviews/<issue-id>/<head-sha>-architecture.md`; record demonstrated blockers and optional follow-ups. Do not run a whole-project assessment here, create owner-facing HTML unless requested, or expand scope for optional refactors. Then load only task-needed skills from the workflow's quality-check table (`codebase-design`, `diagnosing-bugs`, `domain-modeling`, `research`).
 
-### 5. Debate — High-assurance only (Step 4.75)
+### 5. Debate (Step 4.75)
+
+Follow the [canonical engineering review policy](../../../docs/engineering-workflow.md#canonical-engineering-review-policy) for full-diff responsibility, findings and cycle limits.
 
 Load `debate` with resolved base SHA. Saves evidence to
 `.scratch/reviews/<issue-id>/<head-sha>-debate.md`.
 
-### 6. Test audit — High-assurance only (Step 4.9)
+### 6. Test audit (Step 4.9)
 
 Load `test-audit` with resolved base SHA. Saves evidence to
 `.scratch/reviews/<issue-id>/<head-sha>-test-audit.md`.
 
-### 7. Code-review (Step 5.5 — Standard and High-assurance)
+### 7. Code-review (Step 5.5)
 
-Run `code-review` skill against `git diff <base-sha>...HEAD`. Save output to
+Run `code-review` against the complete diff, requirements and affected paths. Follow the [canonical engineering review policy](../../../docs/engineering-workflow.md#canonical-engineering-review-policy). Save output to
 `.scratch/reviews/<issue-id>/<head-sha>-code-review.md`.
 
 ### 8. Guard pre-push
@@ -82,9 +75,9 @@ gh pr create ...
 After opening the PR, publish a concise review-evidence summary as a PR
 comment referencing the local evidence files.
 
-### 10. CI + CodeRabbit (Step 8)
+### 10. CI + hosted review (Step 8)
 
-Wait for CI green. High-assurance only: trigger `@coderabbitai review`.
+Wait for required CI and current-head hosted review gates. CodeRabbit is paused. Greptile is requested once per head; unavailable credit blocks the PR. Follow the canonical engineering review policy.
 Read inline comments with `--paginate` — do not truncate. Do not rely on
 status alone.
 
@@ -94,26 +87,16 @@ Run `guard` Phase 3 (pre-report). Must pass before reporting.
 
 ### 12. Report
 
-Run `capture-wisdom` to save lessons.
-Report to the user: PR link, CI status, CodeRabbit evidence summary,
-any deferred items.
+Run `capture-wisdom` to save lessons. Report the PR link, CI status, current-head hosted review evidence, unresolved blockers and any justified deferrals.
 
 ## Merge rules
 
-- The agent may merge **only when ALL** of these are true:
-  1. The user explicitly says to merge
-  2. CI is green
-  3. No unresolved actionable review comments exist (verified by inspecting
-     inline comments with `--paginate`, not status alone)
-  4. The agent finds no blocker
-- If any condition is not met, report to the user — do not merge.
+- Follow every applicable gate in the [canonical engineering review policy](../../../docs/engineering-workflow.md#canonical-engineering-review-policy), including all three local lenses, current-head CI and hosted verdicts, full comment/thread inspection, effective protection, applicable release proof and explicit owner authorization.
+- Missing or failed mandatory gates block merge. Do not downgrade, waive or substitute them.
 
 ## Evidence staleness
 
-- Markdown files under `docs/`, `.agents/`, and `.github/` are reviewable.
-- Only `.gitignore`, `.gitattributes`, `LICENSE`, and `.scratch/` files
-  are non-reviewable.
-- If any reviewable file changed since evidence was saved, evidence is stale.
+- Review evidence must identify the exact source tree and SHA. Follow the canonical engineering review policy for evidence reuse and staleness.
 
 ## Where to start
 
@@ -129,5 +112,5 @@ any deferred items.
 | No code-review | Step 7 — code-review |
 | Locally unverified | Step 8 — guard pre-push |
 | Not pushed | Step 9 — push + PR |
-| CI not green | Step 10 — CI + CodeRabbit |
+| CI or hosted review incomplete | Step 10 — CI + hosted review |
 | All done | Step 11 — guard pre-report → Step 12 — report |

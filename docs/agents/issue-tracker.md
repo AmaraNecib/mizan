@@ -23,11 +23,15 @@ grilling tickets (`wayfinder:grilling` label). These are tracked as:
 
 ## Review evidence
 
-Review outputs from debate, test-audit, and code-review are saved locally at:
+The [canonical engineering review policy](../engineering-workflow.md#canonical-engineering-review-policy) defines review rules. Reviewers inspect the complete diff; evidence records each lens separately and names the exact reviewed tree.
+
+Architecture and independent review evidence are saved locally at:
 
 ```text
-.scratch/reviews/<issue-id>/<head-sha>-{debate,test-audit,code-review}.md
+.scratch/reviews/<issue-id>/<head-sha>-{architecture,debate,test-audit,code-review}.md
 ```
+
+Keep the three independent lens reports separate. The shared cycle ledger belongs in the issue's review evidence and records each required role per round.
 
 After the PR is opened, a concise summary is posted as a PR comment. The
 local files are provenance, not remote links.
@@ -38,6 +42,4 @@ See `docs/agents/triage-labels.md` for the full vocabulary.
 
 ## Required status checks
 
-Branch protection currently has no required checks configured. The CI job is
-named `Verify (typecheck + test + build)`. If required checks are added later,
-they must use the exact GitHub status context name matching this job.
+The CI job is named `Verify (typecheck + test + build)` in `.github/workflows/ci.yml`. For each PR, inspect live effective branch protection and compare its required status contexts with this job name. This file does not claim whether the context is currently required.

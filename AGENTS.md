@@ -15,7 +15,7 @@ Do not bypass `feature-implement` for code-changing work. Read it first.
 ## Supporting skills
 
 - `.agents/skills/` — task-specific skills (implement, debate, guard, code-review, etc.)
-- `docs/engineering-workflow.md` — the full development lifecycle
+- `docs/engineering-workflow.md` — the full development lifecycle and canonical engineering review policy
 - `docs/agents/issue-tracker.md` — issue tracker configuration
 - `docs/agents/triage-labels.md` — label vocabulary
 - `docs/agents/domain.md` — domain glossary layout
