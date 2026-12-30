@@ -1,0 +1,242 @@
+import { describe, expect, it } from "bun:test";
+import { MemoryAdapter } from "../../src/index.js";
+import type { Source, SourceOutcome } from "../../../compose/src/index.js";
+import {
+  runConformance,
+  type CanonicalContext,
+  type CanonicalSourceScenario,
+  type ConformanceFixture,
+  type SemanticRuleId,
+} from "../../../compose/__tests__/conformance/harness.js";
+
+const now = 1_800_000_000_000;
+type NamedFixture = ConformanceFixture & { readonly name: string };
+
+function memoryFixture(): ConformanceFixture {
+  return {
+    supported: ["source-facts"],
+    source: (scenario: CanonicalSourceScenario) => {
+      const { setup } = scenario;
+      const adapter = new MemoryAdapter({
+        partitionKey: setup.partitionKey,
+        directFacts: setup.entries.map(({ subjectId, fact }) => ({ principalId: subjectId, fact })),
+      });
+      return adapter.source as Source<CanonicalContext>;
+    },
+  };
+}
+
+function customReadOnlyFixture(): ConformanceFixture {
+  return {
+    supported: ["source-facts", "source-outcomes"],
+    source: (scenario: CanonicalSourceScenario): Source<CanonicalContext> => ({
+      contribution: "custom-read-only",
+      recognitionDomains: [],
+      resolve: (query): SourceOutcome => {
+        if (scenario.kind === "miss") return { status: "miss" };
+        if (scenario.kind === "unavailable") return { status: "unavailable", code: "offline" };
+        if (query.partitionKey !== scenario.setup.partitionKey) return { status: "unavailable", code: "offline" };
+        const facts = scenario.kind === "complete-empty" ? []
+          : scenario.setup.entries.filter(({ subjectId }) => subjectId === query.subjectId).map(({ fact }) => fact);
+        return {
+          status: "complete",
+          binding: { subjectId: query.subjectId, partitionKey: query.partitionKey, action: query.action, scope: query.scope },
+          contribution: "custom-read-only",
+          recognitionDomains: [],
+          snapshot: { facts, knownActions: [] },
+          assurance: {
+            consistency: "current",
+            dataAsOf: scenario.kind === "age-max" ? now - 100
+              : scenario.kind === "too-old" ? now - 101
+                : scenario.kind === "future" ? now + 1 : now,
+          },
+        };
+      },
+    }),
+  };
+}
+
+function brokenFixture(name: string, defect: (outcome: Extract<SourceOutcome, { status: "complete" }>, subjectId: string) => Extract<SourceOutcome, { status: "complete" }>): NamedFixture {
+  const base = customReadOnlyFixture();
+  return {
+    name,
+    supported: base.supported,
+    source: (setup) => {
+      const source = base.source(setup);
+      return {
+        ...source,
+        resolve: async (query) => {
+          const outcome = await source.resolve(query);
+          return outcome.status === "complete" ? defect(outcome, query.subjectId) : outcome;
+        },
+      };
+    },
+  };
+}
+
+const brokenCases: readonly { fixture: NamedFixture; ruleId: SemanticRuleId }[] = [
+  {
+    fixture: brokenFixture("wrong-subject-binding", (outcome) => ({
+      ...outcome, binding: { ...outcome.binding, subjectId: "mallory" },
+    })),
+    ruleId: "BINDING.SUBJECT",
+  },
+  {
+    fixture: brokenFixture("wrong-action-binding", (outcome) => ({
+      ...outcome, binding: { ...outcome.binding, action: "records:write" },
+    })),
+    ruleId: "BINDING.ACTION",
+  },
+  {
+    fixture: brokenFixture("wrong-partition-binding", (outcome) => ({
+      ...outcome, binding: { ...outcome.binding, partitionKey: "tenant-b" },
+    })),
+    ruleId: "BINDING.PARTITION",
+  },
+  {
+    fixture: brokenFixture("scope-extra-key", (outcome) => ({
+      ...outcome, binding: { ...outcome.binding, scope: { workspace: "blue", organization: "unexpected" } },
+    })),
+    ruleId: "BINDING.SCOPE",
+  },
+  {
+    fixture: brokenFixture("scope-missing-key", (outcome) => ({
+      ...outcome, binding: { ...outcome.binding, scope: {} },
+    })),
+    ruleId: "BINDING.SCOPE",
+  },
+  {
+    fixture: brokenFixture("scope-wrong-value", (outcome) => ({
+      ...outcome, binding: { ...outcome.binding, scope: { workspace: "green" } },
+    })),
+    ruleId: "BINDING.SCOPE",
+  },
+  {
+    fixture: brokenFixture("denial-dropped", (outcome) => ({
+      ...outcome, snapshot: { ...outcome.snapshot, facts: outcome.snapshot.facts.filter((fact) => fact.effect !== "deny") },
+    })),
+    ruleId: "FACTS.DENY_PRECEDENCE",
+  },
+  {
+    fixture: brokenFixture("stale-evidence", (outcome) => ({
+      ...outcome, assurance: { ...outcome.assurance, dataAsOf: now - 101 },
+    })),
+    ruleId: "OUTCOME.FRESHNESS",
+  },
+  {
+    fixture: brokenFixture("subject-leak", (outcome, subjectId) => subjectId === "bob" ? {
+      ...outcome,
+      snapshot: { ...outcome.snapshot, facts: [
+        { permission: "records:read", effect: "grant" },
+      ] },
+    } : outcome),
+    ruleId: "FACTS.SUBJECT_ISOLATION",
+  },
+  {
+    fixture: brokenFixture("wrong-contribution", (outcome) => ({ ...outcome, contribution: "other" })),
+    ruleId: "SOURCE.CONTRIBUTION",
+  },
+  {
+    fixture: brokenFixture("wrong-recognition-domain", (outcome) => ({
+      ...outcome, recognitionDomains: ["unexpected"],
+    })),
+    ruleId: "SOURCE.RECOGNITION",
+  },
+  {
+    fixture: brokenFixture("incomplete-snapshot", (outcome) => ({
+      ...outcome, snapshot: undefined,
+    } as unknown as typeof outcome)),
+    ruleId: "SOURCE.COMPLETENESS",
+  },
+];
+
+describe("source conformance profiles", () => {
+  it("runs shared source facts for MemoryAdapter and reports unsupported profiles", async () => {
+    const report = await runConformance(memoryFixture(), [
+      "source-facts", "source-outcomes", "cache", "revocation", "management", "import",
+    ]);
+    expect(report.status).toBe("passed");
+    expect(report.passed).toEqual(["source-facts"]);
+    expect(report.unsupported).toEqual(["source-outcomes", "cache", "revocation", "management", "import"]);
+  });
+
+  it("runs fact and outcome scenarios against a custom read-only source", async () => {
+    const report = await runConformance(customReadOnlyFixture(), [
+      "source-facts", "source-outcomes", "cache", "revocation", "management", "import",
+    ]);
+    expect(report.status).toBe("passed");
+    expect(report.passed).toEqual(["source-facts", "source-outcomes"]);
+    expect(report.unsupported).toEqual(["cache", "revocation", "management", "import"]);
+  });
+
+  it("marks an unsupported-only matrix as unsupported, not passed", async () => {
+    const report = await runConformance(memoryFixture(), ["source-outcomes", "cache"]);
+    expect(report.status).toBe("unsupported");
+    expect(report.passed).toEqual([]);
+    expect(report.unsupported).toEqual(["source-outcomes", "cache"]);
+  });
+
+  it("isolates scenario queries and setup from a mutating fixture factory", async () => {
+    const base = customReadOnlyFixture();
+    let laterSubject = "unset";
+    let laterPermission = "unset";
+    let laterScope = "unset";
+    const mutating: ConformanceFixture = {
+      supported: ["source-outcomes"],
+      source: (scenario) => {
+        if (scenario.kind === "miss") {
+          expect(Object.isFrozen(scenario.setup)).toBe(true);
+          expect(Object.isFrozen(scenario.setup.entries)).toBe(true);
+          expect(Object.isFrozen(scenario.setup.entries[0]!.fact)).toBe(true);
+          expect(Object.isFrozen(scenario.setup.entries[1]!.fact.scope)).toBe(true);
+          try {
+            (scenario.setup.entries[0]!.fact as { permission: string }).permission = "poisoned:permission";
+          } catch {}
+          try {
+            (scenario.setup.entries[1]!.fact.scope as { workspace: string }).workspace = "poisoned";
+          } catch {}
+          const source = base.source(scenario);
+          return {
+            ...source,
+            resolve: (request) => {
+              expect(Object.isFrozen(request)).toBe(true);
+              expect(Object.isFrozen(request.context)).toBe(true);
+              expect(Object.isFrozen(request.scope)).toBe(true);
+              expect(request.context.scope === request.scope).toBe(true);
+              try {
+                (request as { subjectId: string }).subjectId = "mallory";
+              } catch {}
+              expect(request.subjectId).toBe("alice");
+              return source.resolve(request);
+            },
+          };
+        }
+        const source = base.source(scenario);
+        if (scenario.kind !== "unavailable") return source;
+        laterPermission = scenario.setup.entries[0]!.fact.permission;
+        laterScope = scenario.setup.entries[1]!.fact.scope?.workspace ?? "missing";
+        return {
+          ...source,
+          resolve: (request) => {
+            laterSubject = request.subjectId;
+            return source.resolve(request);
+          },
+        };
+      },
+    };
+
+    const report = await runConformance(mutating, ["source-outcomes"]);
+    expect(report.passed).toEqual(["source-outcomes"]);
+    expect(laterSubject).toBe("alice");
+    expect(laterPermission).toBe("records:read");
+    expect(laterScope).toBe("red");
+    const laterRun = await runConformance(base, ["source-facts", "source-outcomes"]);
+    expect(laterRun.passed).toEqual(["source-facts", "source-outcomes"]);
+  });
+
+  for (const { fixture, ruleId } of brokenCases) {
+    it(`rejects the ${fixture.name} source with a safe semantic rule`, async () => {
+      await expect(runConformance(fixture, ["source-facts"])).rejects.toMatchObject({ ruleId });
+    });
+  }
+});
