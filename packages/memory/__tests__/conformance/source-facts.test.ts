@@ -156,6 +156,12 @@ const brokenCases: readonly { fixture: NamedFixture; ruleId: SemanticRuleId }[] 
     ruleId: "BINDING.ACTION",
   },
   {
+    fixture: brokenFixture("fixed-read-action-binding", (outcome) => ({
+      ...outcome, binding: { ...outcome.binding, action: "records:read" },
+    })),
+    ruleId: "BINDING.ACTION",
+  },
+  {
     fixture: brokenFixture("wrong-partition-binding", (outcome) => ({
       ...outcome, binding: { ...outcome.binding, partitionKey: "tenant-b" },
     })),
@@ -261,6 +267,78 @@ describe("source conformance profiles", () => {
     };
     await expect(runConformance(stale, ["source-outcomes"])).rejects.toMatchObject({ ruleId: "OUTCOME.FRESHNESS" });
   });
+
+  for (const kind of ["age-max", "too-old", "future"] as const) {
+    it(`rejects a substituted timestamp for the ${kind} scenario`, async () => {
+      const base = customReadOnlyFixture();
+      const substituted: ConformanceFixture = {
+        supported: ["source-outcomes"],
+        source: (scenario) => {
+          const source = base.source(scenario);
+          return {
+            ...source,
+            resolve: async (query): Promise<SourceOutcome> => {
+              const outcome = await source.resolve(query);
+              return scenario.kind === kind && outcome.status === "complete"
+                ? { ...outcome, assurance: { ...outcome.assurance, dataAsOf: kind === "age-max" ? now : now - 102 } }
+                : outcome;
+            },
+          };
+        },
+      };
+      await expect(runConformance(substituted, ["source-outcomes"])).rejects.toMatchObject({ ruleId: "OUTCOME.FRESHNESS" });
+    });
+  }
+
+  it("uses each captured freshness outcome without resolving its source again", async () => {
+    const base = customReadOnlyFixture();
+    const calls = new Map<string, number>();
+    const once: ConformanceFixture = {
+      supported: ["source-outcomes"],
+      source: (scenario) => {
+        const source = base.source(scenario);
+        return {
+          ...source,
+          resolve(query) {
+            if (["age-max", "too-old", "future"].includes(scenario.kind)) {
+              const count = (calls.get(scenario.kind) ?? 0) + 1;
+              calls.set(scenario.kind, count);
+              if (count > 1) throw new Error("freshness source resolved twice");
+            }
+            return source.resolve(query);
+          },
+        };
+      },
+    };
+    await runConformance(once, ["source-outcomes"]);
+    expect([...calls.entries()]).toEqual([["age-max", 1], ["too-old", 1], ["future", 1]]);
+  });
+
+  for (const status of ["miss", "unavailable"] as const) {
+    it(`accepts an action-limited source returning ${status} for the alternate action`, async () => {
+      const base = customReadOnlyFixture();
+      let alternateCalls = 0;
+      const limited: ConformanceFixture = {
+        supported: ["source-facts"],
+        source: (scenario) => {
+          const source = base.source(scenario);
+          return {
+            ...source,
+            resolve(query) {
+              if (query.action === "records:write") {
+                alternateCalls += 1;
+                return status === "miss" ? { status: "miss" } : { status: "unavailable", code: "unsupported-action" };
+              }
+              return source.resolve(query);
+            },
+          };
+        },
+      };
+      const report = await runConformance(limited, ["source-facts"]);
+      expect(report.passed).toEqual(["source-facts"]);
+      expect(alternateCalls).toBe(1);
+    });
+  }
 
   it("marks an unsupported-only matrix as unsupported, not passed", async () => {
     const report = await runConformance(memoryFixture(), ["source-outcomes", "cache"]);

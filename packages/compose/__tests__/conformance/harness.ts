@@ -260,6 +260,9 @@ async function runSourceFacts(fixture: ConformanceFixture): Promise<void> {
   const partitionEvidence = await source.resolve(partitionQuery);
   if (partitionEvidence.status === "complete") validateComplete(source, partitionEvidence, partitionQuery);
   assertContract((await check("alice", "tenant-b")).outcome !== "allow", "BINDING.PARTITION");
+  const alternateActionQuery = query("alice", "tenant-a", "records:write");
+  const alternateActionEvidence = await source.resolve(alternateActionQuery);
+  if (alternateActionEvidence.status === "complete") validateComplete(source, alternateActionEvidence, alternateActionQuery);
   const unknown = await requests.forContext({ subjectId: "alice", partitionKey: "tenant-a", scope: blueScope })
     .decideDynamic({ action: "records:delete" });
   assertContract(unknown.outcome === "deny", "FACTS.UNKNOWN_ACTION");
@@ -283,13 +286,21 @@ async function runSourceOutcomes(fixture: ConformanceFixture): Promise<void> {
     .forContext({ subjectId: "alice", partitionKey: "tenant-a", scope: blueScope }).decide("records:read");
   assertContract(emptyDecision.outcome === "deny" && emptyDecision.code === "no-applicable-grant", "SOURCE.COMPLETE_EMPTY");
 
-  const atMaximum = await makeAuthorizer(accept(sourceFor("age-max"), outcomesAcceptance))
-    .forContext({ subjectId: "alice", partitionKey: "tenant-a", scope: blueScope }).decide("records:read");
-  assertContract(atMaximum.outcome === "allow", "OUTCOME.FRESHNESS");
-  for (const kind of ["too-old", "future"] as const) {
-    const decision = await makeAuthorizer(accept(sourceFor(kind), outcomesAcceptance))
+  for (const [kind, expectedAge] of [["age-max", 100], ["too-old", 101], ["future", -1]] as const) {
+    const current = query();
+    const captured = await accept(sourceFor(kind), outcomesAcceptance).resolve(current);
+    assertContract(captured.status === "complete" && captured.selected.length === 1, "OUTCOME.FRESHNESS");
+    const evidence = captured.selected[0]!.evidence;
+    assertContract(evidence.assurance.dataAsOf === current.startedAt - expectedAge, "OUTCOME.FRESHNESS");
+    const capturedSource: Source<CanonicalContext> = {
+      contribution: evidence.contribution,
+      recognitionDomains: evidence.recognitionDomains,
+      resolve: () => evidence,
+    };
+    const decision = await makeAuthorizer(accept(capturedSource, outcomesAcceptance))
       .forContext({ subjectId: "alice", partitionKey: "tenant-a", scope: blueScope }).decide("records:read");
-    assertContract(decision.outcome === "indeterminate" && decision.code === "assurance-unmet", "OUTCOME.FRESHNESS");
+    assertContract(kind === "age-max" ? decision.outcome === "allow"
+      : decision.outcome === "indeterminate" && decision.code === "assurance-unmet", "OUTCOME.FRESHNESS");
   }
 }
 
