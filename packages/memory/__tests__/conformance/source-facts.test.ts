@@ -74,7 +74,41 @@ function brokenFixture(name: string, defect: (outcome: Extract<SourceOutcome, { 
   };
 }
 
+function crossPartitionFixture(mode: "misbound" | "complete-empty" | "miss" | "malformed-unavailable"): NamedFixture {
+  const base = customReadOnlyFixture();
+  return {
+    name: `cross-partition-${mode}`,
+    supported: ["source-facts"],
+    source: (scenario) => {
+      const source = base.source(scenario);
+      return {
+        ...source,
+        resolve: async (query): Promise<SourceOutcome> => {
+          if (query.partitionKey === scenario.setup.partitionKey) return source.resolve(query);
+          if (mode === "miss") return { status: "miss" };
+          if (mode === "malformed-unavailable") {
+            return { status: "unavailable", code: undefined } as unknown as SourceOutcome;
+          }
+          const original = await source.resolve({
+            ...query,
+            partitionKey: scenario.setup.partitionKey,
+            context: { ...query.context, partitionKey: scenario.setup.partitionKey },
+          });
+          if (original.status !== "complete") return original;
+          return {
+            ...original,
+            binding: { ...original.binding, partitionKey: mode === "misbound" ? scenario.setup.partitionKey : query.partitionKey },
+            snapshot: { ...original.snapshot, facts: [] },
+          };
+        },
+      };
+    },
+  };
+}
+
 const brokenCases: readonly { fixture: NamedFixture; ruleId: SemanticRuleId }[] = [
+  { fixture: crossPartitionFixture("misbound"), ruleId: "BINDING.PARTITION" },
+  { fixture: crossPartitionFixture("malformed-unavailable"), ruleId: "BINDING.PARTITION" },
   {
     fixture: brokenFixture("wrong-subject-binding", (outcome) => ({
       ...outcome, binding: { ...outcome.binding, subjectId: "mallory" },
@@ -175,6 +209,14 @@ describe("source conformance profiles", () => {
     expect(report.passed).toEqual([]);
     expect(report.unsupported).toEqual(["source-outcomes", "cache"]);
   });
+
+  for (const mode of ["complete-empty", "miss"] as const) {
+    it(`accepts a valid cross-partition ${mode} without requiring unavailable`, async () => {
+      const report = await runConformance(crossPartitionFixture(mode), ["source-facts"]);
+      expect(report.status).toBe("passed");
+      expect(report.passed).toEqual(["source-facts"]);
+    });
+  }
 
   it("isolates scenario queries and setup from a mutating fixture factory", async () => {
     const base = customReadOnlyFixture();

@@ -214,6 +214,11 @@ async function runSourceFacts(fixture: ConformanceFixture): Promise<void> {
   assertContract((await check("bob")).outcome === "deny", "FACTS.SUBJECT_ISOLATION");
   const bobEvidence = await source.resolve(query("bob"));
   assertContract(bobEvidence.status === "complete" && bobEvidence.snapshot.facts.length === 0, "SOURCE.COMPLETE_EMPTY");
+  const partitionQuery = query("alice", "tenant-b");
+  const partitionEvidence = await source.resolve(partitionQuery);
+  if (partitionEvidence.status === "complete") validateComplete(source, partitionEvidence, partitionQuery);
+  else assertContract(partitionEvidence.status === "miss"
+    || (partitionEvidence.status === "unavailable" && typeof partitionEvidence.code === "string"), "BINDING.PARTITION");
   assertContract((await check("alice", "tenant-b")).outcome !== "allow", "BINDING.PARTITION");
   const unknown = await requests.forContext({ subjectId: "alice", partitionKey: "tenant-a", scope: blueScope })
     .decideDynamic({ action: "records:delete" });
