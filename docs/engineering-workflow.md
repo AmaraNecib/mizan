@@ -70,7 +70,9 @@ Design (.scratch/implementation/)
     ↓
 Implementation (implement skill: TDD)
     ↓
-Quality Check (skill-guided: codebase-design, diagnosing-bugs, domain-modeling, ...)
+PR-scoped architecture assessment (improve-codebase-architecture)
+    ↓
+Quality Check (task-needed skills)
     ↓
 Debate (adversarial review: critic + defender)
     ↓
@@ -88,7 +90,7 @@ GitHub Actions Verification
     ↓
 Fix CI (if necessary)
     ↓
-CodeRabbit Review (manual @coderabbitai review trigger; auto-review disabled in config)
+Current-head hosted review gates (Verify, Greptile and Security)
     ↓
 Address Review Feedback
     ↓
@@ -143,13 +145,13 @@ The design document must specify:
 
 ### 4. Implementation (implement skill)
 
-Load the `implement` skill. It reads the issue, implements using TDD at pre-agreed seams, runs typechecking and tests regularly, then runs `code-review` and commits to the current branch.
+Load the `implement` skill. It reads the issue and implements using TDD at pre-agreed seams. The lifecycle owner runs architecture assessment and independent reviews in the sequence below, then owns commits and later gates.
 
 See `.agents/skills/implement/SKILL.md` for details.
 
-### 4.5 — Quality Check (Skill-Guided Review)
+### 4.5 — Architecture assessment and quality check
 
-After implementation but before running tests, load relevant skills to catch issues early.
+After implementation and before independent review, run the PR-scoped `improve-codebase-architecture` assessment. Record demonstrated blockers and optional follow-ups; no automatic scope expansion or public-interface redesign. Then, before focused verification, load task-needed skills for other quality checks.
 
 The agent selects skills based on what the change touches:
 
@@ -158,7 +160,7 @@ The agent selects skills based on what the change touches:
 | New module, interface, or architecture | `codebase-design` — check depth, seam placement, deletion test |
 | Complex logic, state, or edge cases | `diagnosing-bugs` — catch logic errors early |
 | Domain entities, terms, or data models | `domain-modeling` — check ubiquitous language alignment |
-| Any production code | `code-review` — review against coding standards |
+| Every change | Debate, test-audit and code-review independently inspect the complete change, as required by the canonical policy |
 | Large feature from a spec | `implement` — already loaded in step 4 |
 | Unclear requirements or unknowns | `research` — investigate against primary sources |
 | Planning a large chunk of work | `wayfinder` — break into investigation tickets |
@@ -168,7 +170,7 @@ The agent does **not** load all blindly — it picks the ones relevant to the is
 **Why this exists:**
 - Catches design and logic problems before tests are written
 - Catches things `code-review` might miss (domain alignment, architecture depth, bug patterns)
-- Uses the `.diwan/` model registry to route each skill to the best model
+- Loads task-relevant skills without enabling optional providers or changing reviewer independence
 
 ### 5. Local Verification
 
@@ -188,61 +190,21 @@ GitHub Actions **must not** be the first place failures are discovered. The obje
 
 > GitHub Actions should verify the work, not discover predictable failures.
 
-### 5.5 Pre-Push Self-Review (code-review skill)
+### 5.5 Local review
 
-After local verification passes but **before pushing**, the agent runs the
-`code-review` skill against the current branch to catch issues locally.
+Before push, run the applicable independent local review lenses against the complete diff, requirements and affected paths. Apply the [canonical engineering review policy](#canonical-engineering-review-policy) for architecture assessment, finding format, decisions and the three-cycle cap. Standards and Spec remain separate reports. Do not choose providers from an optional catalogue or partition the diff by reviewer role.
 
-**How it works:**
+### 5.75 — Review tiers
 
-1. The parent agent selects a review-capable model (e.g., `opencode-go/mimo-2.5` for review tasks).
-2. The parent agent invokes the built-in `code-review` skill with the fixed point being
-   `develop` (or the merge-base of the feature branch):
-   ```text
-   git diff develop...HEAD
-   ```
-3. The code-review skill spawns **two parallel sub-agents**:
-   - **Standards** — checks code against documented coding standards +
-     Fowler smell baseline
-   - **Spec** — checks if the implementation matches the originating
-     ticket and implementation-ready specification
-4. The skill aggregates findings into a single report.
+Select and record the risk tier and base SHA before review:
 
-**Pass/Fail:**
+| Tier | Scope |
+|---|---|
+| Lightweight | Only genuinely non-reviewable files such as `.gitignore`, `.gitattributes`, `LICENSE` or `.scratch/` |
+| Standard | Code, tests, CI, workflow, configuration or release scripts |
+| High-assurance | Authorization, permission, denial, revocation or security-sensitive changes |
 
-- **No actionable findings** from either axis → ✅ safe to push. Proceed to step 6.
-- **Actionable findings** → 🔧 fix them locally, re-run local verification
-  (step 5), then re-run the self-review.
-- **Only advisory warnings** (non-blocking) → agent uses judgment: push
-  with `status:needs-investigation` label or fix before pushing.
-
-**Why this exists:**
-
-- Catches issues before they reach CodeRabbit or CI, reducing feedback loops.
-- Runs on Windows natively (no WSL required for the review itself).
-- Uses the `.diwan/` model registry to enable model diversity — the reviewer
-  can use a different model than the parent.
-- The `code-review` skill's Standards + Spec axes catch problems CodeRabbit might
-  miss (spec drift, smell violations, missing tests).
-
-### 5.75 — Review Tiers
-
-Not every change needs the same review depth. Select the tier before the first
-push based on what the change touches:
-
-| Tier | Applies to | Required steps |
-|------|-----------|----------------|
-| **Lightweight** | Genuinely non-reviewable files only (.gitignore, .gitattributes, .coderabbit.yaml, LICENSE, .scratch/) | Guard → Push |
-| **Standard** | Code changes, CI, workflow, config, CodeRabbit config, release scripts | Guard → Code-review → Push |
-| **High-assurance** | Authorization decisions, permission evaluation, denial logic, revocation, security-sensitive changes | Guard → Debate → Test-audit → Code-review → CodeRabbit → Push |
-
-CodeRabbit is mandatory only for High-assurance work. For Standard work it is
-optional; the code-review skill provides sufficient coverage.
-
-The selected tier and the base commit SHA are recorded at the start of
-implementation and passed through all review steps. Markdown files under `docs/`, `.agents/`, and `.github/` are reviewable.
-Only `.gitignore`, `.gitattributes`, `LICENSE`, and `.scratch/` files are
-non-reviewable. If any reviewable file changed, evidence is stale.
+All three independent local lenses are required for every tier. Higher risk can add checks; it never removes a lens. Workflow, skills and other Markdown are reviewable. Any changed reviewable file invalidates evidence that does not cover the new tree. Apply this policy to every review role and finding.
 
 ### 6. Push Feature Branch
 
@@ -277,21 +239,9 @@ Wait for all required CI checks to pass. If any check fails:
 - Push the fix
 - Wait for CI again
 
-### 9. CodeRabbit Review
+### 9. Hosted review
 
-CodeRabbit auto-review is fully disabled in config. Trigger it manually on every review cycle.
-
-Only after CI is fully green:
-- Comment `@coderabbitai review` in the PR
-- Wait for CodeRabbit to complete (typically 1-5 min depending on size)
-- Check the review summary for actionable findings (aim for clean with no actionable items)
-- If CodeRabbit finds problems:
-  1. Load the `implement` skill with CodeRabbit's findings as the input spec — it will fix, test, code-review, and commit
-  2. Push the fixes
-  3. Wait for CI to complete
-  4. Trigger `@coderabbitai review` again
-  5. Wait for CodeRabbit to re-review
-- Repeat until CodeRabbit has no actionable findings
+Use the current-head hosted review gates in the [canonical engineering review policy](#canonical-engineering-review-policy). CodeRabbit is paused. Greptile is requested once per head; unavailable credit blocks that PR. Do not use a provider substitute or repeat request.
 
 ### 10. Address Review Feedback
 
@@ -300,11 +250,11 @@ Only after CI is fully green:
 
 ### 11. Final CI Verification
 
-After all review feedback is addressed and CI is green again, the PR is ready to merge.
+Green CI and addressed feedback are necessary, not sufficient for merge readiness. Verify every applicable [canonical merge gate](#merge-gates-and-authority), including current-head hosted verdicts, live effective protection and explicit owner authorization. A missing or failed gate keeps the PR blocked.
 
 ### 12. Merge
 
-Merge into `develop` using squash merge. The commit message should reference the issue:
+Merge into `develop` using squash merge only after every applicable canonical merge gate passes and the owner explicitly authorizes this merge. Completing CI or this numbered step does not grant merge permission. The commit message should reference the issue:
 
 ```text
 23: foundation: fixed-version core and memory packages (closes #23)
@@ -370,191 +320,118 @@ bun run test       # All package tests
 bun run build      # Compile all packages to dist/
 ```
 
-If a hook fails, the commit or push is blocked. Fix the issue locally, then retry. To bypass hooks temporarily (e.g., WIP save), use `git commit --no-verify` or `git push --no-verify`.
+If a hook fails, the commit or push is blocked. Fix the cause and run the hook normally again. Do not bypass hooks.
 
 ---
 
-## Review Policy
+## Canonical engineering review policy
+
+This section is the single repository-level source for architecture assessment, local review, findings, review-cycle limits and merge evidence. Skill files describe execution mechanics and link here. If another repository file conflicts, follow this section and remove the conflicting instruction in the same change.
+
+Issue #104 records the owner's approval of this policy and implementation. Repository adoption remains pending independent review, governance approval and merge. Until those steps finish, this PR follows the existing deeper governance route and does not use its new round cap as a waiver. Higher-priority instructions still govern, including all three independent local lenses.
+
+### Before independent review
+
+Run `improve-codebase-architecture` against the proposed PR scope and affected paths before independent review. Record a concise assessment at `.scratch/reviews/<issue-id>/<candidate-tree>-architecture.md` with reviewed paths, demonstrated blockers and out-of-scope opportunities. The skill's owner-facing HTML presentation applies when the owner asks for it; it is not required paperwork for each review.
+
+Fix demonstrated architecture blockers in scope. Track optional or out-of-scope refactors separately. Do not expand the PR or redesign public interfaces without approval. A whole-project architecture assessment is separate from this PR-scoped pass.
+
+### Complete-diff responsibility
+
+Every independent reviewer receives and reviews the complete diff, requirements, affected paths and relevant design context. Role emphasis may differ, but roles do not own file subsets and may not hide defects outside their emphasis. Debate, test-audit and code-review are all required independent local lenses for every change. Tier may add scrutiny, not remove a lens. Keep independent sessions. Standards and Spec reports remain separate. Specialist roles also inspect the whole change.
+
+The parent owns orchestration and adjudication. Delegated workers load only the skills their task needs. A brief names the goal, absolute worktree, revision, scope and authority, verbatim findings, proof required and completion report. Reviewers do not load implementation skills unless their task requires them.
+
+### Finding format and decisions
+
+Every finding identifies severity P0-P3, exact reviewed SHA/tree, file and line, evidence or a reproducible counterexample, impact and correction. A report missing these fields is malformed and must be completed before adjudication. Preferences are advisory, not defects.
+
+- **P0:** critical, immediate harm. Fix before merge.
+- **P1:** serious blocker. Fix before merge.
+- **P2:** significant defect. Fix if in scope. Defer only when outside PR scope and the merged change remains correct and safe, with a linked issue, evidence and rationale.
+- **P3:** minor improvement. Fix when value justifies cost; otherwise record the decision when relevant.
+
+The parent deduplicates and verifies findings, then records fix, dismiss or defer with rationale and evidence. Scope disagreement alone does not permit deferral. Mandatory failed or missing gates are never downgraded or deferred.
+
+Use this minimum record for each finding:
 
 ```text
-Local Verification (step 5)
-    ↓
-Pre-Push Self-Review (step 5.5) — code-review skill, local agent review
-    ↓
-Push Feature Branch (step 6)
-    ↓
-Open Pull Request (step 7)
-    ↓
-GitHub Actions (all required checks green)
-    ↓
-Request CodeRabbit Review (step 9)
-    ↓
-Address comments (step 10)
-    ↓
-GitHub Actions green again (if new commits)
-    ↓
-Ready for merge
+Finding: <stable id>
+Severity: P0 | P1 | P2 | P3
+Reviewed tree / SHA: <exact source tree and revision>
+Location: <file:line>
+Evidence: <source evidence or reproducible counterexample>
+Impact: <specific consequence>
+Correction: <concrete fix>
+Disposition: fix | dismiss | defer
+Rationale and evidence: <why the disposition is valid>
+Linked issue: <required for an allowed P2 deferral>
 ```
 
-### Two-Layer Review
+Keep the original independent reports intact. The parent records deduplication and final dispositions separately.
 
-The project uses a **two-layer review system**:
+### Bounded review cycles
 
-**Layer 1: Pre-Push Self-Review** (`code-review` skill, step 5.5)
-- Runs locally before pushing
-- Uses the `code-review` skill with parallel Standards + Spec sub-agents
-- Can use a different model (e.g., `opencode-go/mimo-2.5`)
-- Catches spec drift, smell violations, missing tests, standard breaches
-- Runs on Windows, no WSL required
+A bounded change has at most three local review/debate cycles: independent initial review, review of verified fixes, and final adjudication. The count applies across all local lenses together. Renaming a task, provider or head does not reset it. Do not truncate findings or stop collecting independent roles after a round starts.
 
-**Layer 2: CodeRabbit Review** (step 9)
-- Runs via GitHub after all checks pass
-- Provides automated AI code review
-- Catches pattern-level issues the local review might miss
+At the cap, unresolved blockers stop merge. The parent requests a bounded owner decision or scope split. A material scope change requires real re-scoping and a recorded reason; it is not a silent reset. Hosted findings do not replace local proof or current-head hosted gates. New unresolved hosted defects at the cap block merge until the owner chooses an explicit re-scope. No owner decision can waive mandatory checks.
 
-CodeRabbit should be triggered only after the Pull Request CI is passing. This avoids wasting review time on failures that would have been caught by CI. The local self-review avoids wasting CI and CodeRabbit on issues that could have been caught locally.
+Keep a shared ledger in the evidence for the bounded change:
 
----
+| Round | Purpose | Lenses started and complete | Head/tree | Remaining blockers |
+|---|---|---|---|---|
+| 1 | Independent initial review | List each required lens | Exact revision | Findings or none |
+| 2 | Review verified fixes | List each required lens | Exact revision | Findings or none |
+| 3 | Final adjudication | List each required lens | Exact revision | Findings or none |
 
-## Solo-Developer Agent Workflow
+Count one row per local review/debate round, not one row per reviewer. Record every required role for each started round; no round is complete while an independent role or its findings are missing.
 
-This section defines the protocol for a **single human developer** working with an **AI agent** (e.g., a coding assistant) and **CodeRabbit** as the automated reviewer.
+### Frozen review candidate
 
-In this workflow, the **agent is the de facto reviewer**. The human sets policy, the agent executes, and CodeRabbit provides the automated code review. The agent MUST NOT merge a PR until all three gates below pass.
+Before architecture assessment and independent review, the lifecycle owner records the resolved merge-base, current HEAD and an explicit inventory of intended candidate paths, including new files and deletions. Inspect `git status --short` and `git ls-files --others --exclude-standard`; account for every reviewable path. Stage only the intended paths with `git add -- <paths>`. Never stage unrelated work to make a check pass. If unrelated changes cannot be isolated, stop and use an isolated checkout.
 
-### Branch Protection Policy
+Freeze the candidate with `git write-tree` and record the returned candidate tree ID. The complete review diff is `git diff <base-sha> <candidate-tree>`; obtain the path list with `git diff --name-status <base-sha> <candidate-tree>`. These two-endpoint commands include committed branch changes plus staged additions, modifications and deletions. A HEAD-only three-dot diff is not the candidate when implementation is uncommitted. Check emptiness on the frozen candidate diff, not HEAD alone. Even for an already committed change, pin its tree and resolved base once.
 
-| Branch | Approval required | Status checks required | Notes |
-|---|---|---|---|
-| `develop` | **No for now** | **Yes (`CI / Foundation verification`)** | PR required; agent can merge after CI and review gates pass |
-| `main` | **No for now** | **Yes (`CI / Foundation verification`)** | PR required; human release decision is still required; enable one approval when a second reviewer is available |
+Before starting readers and after each review or verification pass, check `git diff --cached --quiet <candidate-tree>` and `git diff --quiet`, and recheck the untracked-path inventory. Both diffs must exit zero and no untracked reviewable candidate may be omitted. No writer changes the candidate while readers are active. Any candidate change requires a new tree and affected current-source verification and independent review; it does not silently reset the shared cycle ledger.
 
-Both branches reject direct pushes, force pushes, and deletion. `main` is intentionally the stable branch; its extra safety comes from release PRs, tags, and the human release decision even while this solo workflow does not require a second GitHub approval.
+Every reviewer receives the same base, HEAD, candidate tree, full candidate diff command, inventory and requirements. Read full changed files and affected context from that unchanged checkout, or directly from the pinned tree with `git show <candidate-tree>:<path>`. For a deleted file inspect the base version. Store reports by candidate tree while uncommitted, identifying HEAD separately; do not label HEAD as the reviewed candidate.
 
-### Pre-Merge Gate (Three-Step)
+After applicable local gates, the lifecycle owner commits through the normal hook and verifies `git rev-parse HEAD^{tree}` equals the reviewed candidate tree. A hook or commit that changes source breaks that binding and requires the applicable verification and re-review before push. Only exact equality permits a committed-SHA evidence binding that preserves the original reviewed tree and execution time; differing source cannot be relabeled as current.
 
-Before merging any PR into `develop`, the agent MUST verify **all three steps** pass. If any step fails, the agent MUST NOT merge; it must surface the issue to the human.
+### Evidence and verification
 
-#### Step 1 — CI Status
+Avoid repeating an identical check without a cause. Preserve the complete local typecheck, lint, test and build gates, actual NORMAL pre-commit and pre-push hooks, and applicable browser, integration and packed-consumer proof. Use focused red-first tests during edits. Do not use bypasses or retry-until-green behavior.
 
-All CI jobs must be `pass`:
-1. Type Check
-2. Lint
-3. Test
-4. Build
+Evidence names the exact source tree and SHA. Reuse evidence only when it proves byte/source equivalence and identifies the original tree. Never label evidence from different source as current. A reviewable change makes prior review evidence stale unless the evidence explicitly covers the new tree.
 
-If any job is `fail` or `pending` → **fix and re-run, do not merge**.
+### Merge gates and authority
 
-If any job is `pending` for an extended period (e.g., >10 minutes), investigate via `gh run watch`.
+Before merge, retain every applicable gate:
 
-#### Step 2 — CodeRabbit Two-Condition Check
+- Complete local review lenses and verified finding dispositions.
+- Current-head hosted Verify and Greptile 5/5 with no findings, plus the separate Security review.
+- All required CI checks, full comment and thread inspection, and resolution of actionable findings.
+- Effective branch protection verified live for this PR, with its check time and source recorded; reviewer independence (including the owner-approved same-family separate-session exception); and explicit owner authorization to merge. Static documentation never substitutes for that live check. A protection mismatch blocks readiness; report the mismatch and obtain an authorized remediation decision. Verifying protection does not authorize changing branch settings or bypassing them.
+- Applicable production and release proof.
 
-A CodeRabbit review is considered **"done and clean"** when **BOTH** conditions are true:
+Greptile is requested once per head. If its credit is unavailable, stop that PR; do not retry or substitute a provider. CodeRabbit is paused. OpenCode is optional and not enabled by catalogue presence. No local policy change replaces an owner gate.
 
-**Condition 1 — Verbal check**: CodeRabbit's most recent review summary says **"No actionable comments were generated"** OR only contains `⚠️ Warning` items (advisory only, not blockers).
+This issue's policy change itself uses the existing deeper review route until adopted and merged. It does not activate its own cap or simplify its own roles. Repository policy cannot override higher-priority global instructions. The global instruction requiring all three local lenses remains compatible; any other conflict must be named, not hidden in activation wording.
 
-**Condition 2 — Temporal check**: Does the latest commit change **reviewable code**?
+### Scenario decisions
 
-Reviewable code means: TypeScript, tests, CI config, or any file that *could* produce a new CodeRabbit finding.
-
-Non-reviewable code means: docs (.md), .gitignore, .gitattributes, .coderabbit.yaml, README, scratch files (.scratch/), or any config that doesn't affect the code being reviewed.
-
-- If the latest commit changes **reviewable code** → review IS stale, needs re-trigger
-- If the latest commit changes **only non-reviewable code** → old review is still valid, no re-trigger needed
-
-This avoids unnecessary re-triggers for docs-only or config-only commits.
-
-Use the `gh` CLI to check review status and fetch comments:
-
-```bash
-# Check review status via CodeRabbit check
-gh pr view <num> --json statusCheckRollup
-
-# Check latest review comment / summary
-gh pr view <num> --comments --json comments
-
-# Compare to latest commit
-gh pr view <num> --json headRefOid
-```
-
-For **inline review comments marked "Outdated"** (file-level, line-level Nits), the agent MUST:
-1. Note the file and the original concern
-2. Read the current state of that file
-3. Determine: was the concern addressed in a later commit?
-4. If yes → concern is resolved, no action
-5. If no → concern still stands, treat as open finding
-
-**Decision tree for Step 2:**
-
-| Situation | Action |
+| Scenario | Required decision |
 |---|---|
-| CodeRabbit check is `pending` / `in_progress` | ⏳ **Wait** — do not trigger anything |
-| CodeRabbit check is `fail` (actionable findings) | 🔧 **Fix findings locally, push, re-trigger CodeRabbit** |
-| CodeRabbit check is `pass` AND Condition 1 + 2 both pass | ✅ **Proceed to Step 3** |
-| CodeRabbit check is `pass` BUT Condition 2 fails (stale review) | 🔧 **Apply narrow workaround** (see below) |
-| CodeRabbit check is `pass` BUT inline concerns remain unresolved | 🔧 **Fix the concerns, push, re-trigger** |
+| P0 or P1 proposed for deferral | Block merge; fix it. |
+| In-scope P2 | Fix it. |
+| Out-of-scope P2 with evidence and linked issue | Defer only if the merged change remains correct and safe. |
+| Third local cycle ends with a blocker | Stop; owner decides a bounded scope or split. |
+| Evidence SHA differs and reviewable files changed | Reject as stale. |
+| Material scope change after the cap | Do not reset automatically; re-scope explicitly. |
+| Hosted result covers an older head or required provider is unavailable | Hosted gate remains blocked. |
+| Reviewer omits diff areas outside their emphasis | Review is incomplete; inspect the full diff. |
 
-#### Step 3 — Agent's Own Judgment (Soft Check)
-
-Even with green CI and clean CodeRabbit review, the agent MUST also consider:
-
-- Is the architecture impact captured in the PR description?
-- Are there security implications not addressed?
-- Do tests cover the change adequately?
-- Is the diff suspicious (unrelated file changes, large generated files, secrets, etc.)?
-- Does the PR description accurately reflect the changes?
-
-#### Merge Policy
-
-The agent may merge **only when** all of these are true:
-1. The user explicitly says to merge (e.g., "merge it", "go ahead")
-2. CI is green
-3. CodeRabbit has no unresolved actionable comments (verified by inspecting
-   inline comments, not status alone)
-4. The agent finds no blocker in its own judgment
-
-If any of 2-4 is not met, the agent reports the issue to the user and does
-not merge. The agent never merges autonomously.
-
-#### CodeRabbit Evidence Check (not status check)
-
-The CodeRabbit status check (SUCCESS/FAIL) is not reliable. The agent
-must verify two things:
-
-1. **Fetch the review summary** — does it cover the latest reviewable commit?
-   (If the latest commit is docs-only, evidence may still be valid.)
-2. **Fetch all inline comments** —
-   `gh api --paginate repos/<owner>/<repo>/pulls/<num>/comments`
-   Do not truncate bodies.
-   — Are there unresolved actionable findings?
-   — Was the review rate-limited or unavailable?
-
-If CodeRabbit is rate-limited or unavailable, report that clearly and require
-an explicit human decision. Do not pretend the review occurred.
-
-#### Reporting
-
-When all gates pass, the agent reports to the user:
-- PR link
-- CI status
-- CodeRabbit evidence summary
-- Review evidence paths (`.scratch/reviews/<issue-id>/<head-sha>-*`)
-- Merge command for the human to run
-
-### Why This Workflow Exists
-
-A solo developer cannot approve their own PR. Traditional branch protection
-(require 1 approval) blocks all merges. This workflow replaces the
-human-approval gate with an **automated, deterministic agent gate** that:
-
-1. **CI** = "did the build pass?"
-2. **CodeRabbit evidence** = "are there real findings or just a status?"
-3. **Review tiers** = "does this change need high-assurance scrutiny?"
-4. **Agent judgment** = "is anything obviously wrong that the tools missed?"
-
-The agent is accountable for running these gates and reporting the result.
-The human is accountable for the final merge decision.
-
+For workflow and evidence path conventions, see [issue tracker review evidence](agents/issue-tracker.md#review-evidence).
 ---
 
 ## Wisdom maintenance
@@ -580,9 +457,8 @@ A feature is complete when:
 - [ ] Feature branch is pushed
 - [ ] Pull Request exists in GitHub
 - [ ] GitHub Actions are green
-- [ ] CodeRabbit review has been triggered and completed (High-assurance only;
-      optional for Standard, skipped for Lightweight)
-- [ ] CodeRabbit feedback has been addressed (High-assurance only;
-      if any)
+- [ ] Current-head hosted review gates pass, including Greptile 5/5 and separate Security
+- [ ] Full comments and threads were inspected and actionable findings resolved
+- [ ] Owner explicitly authorized merge and effective protection was verified
 - [ ] PR has been merged into `develop`
 - [ ] Issue has been closed
