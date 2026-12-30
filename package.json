@@ -7,7 +7,8 @@
   ],
   "scripts": {
     "build": "bun run --filter='@mizan/*' build",
-    "test": "bun run --filter='@mizan/*' test",
+    "test": "bun run --filter='@mizan/*' test && bun run test:application",
+    "test:application": "bun test tests/application-consumers",
     "typecheck": "bun run --filter='@mizan/*' typecheck",
     "lint": "bun run --filter='@mizan/*' lint",
     "verify:packed": "node tests/packed-consumers/run.mjs",

@@ -9,7 +9,7 @@ import { verifyInventory } from "./verify-inventory.mjs";
 import { evaluateNeeds, requiredJobs } from "./verify-aggregate.mjs";
 
 const root = new URL("../../", import.meta.url);
-const workflow = await readFile(new URL(".github/workflows/ci.yml", root), "utf8");
+const workflow = (await readFile(new URL(".github/workflows/ci.yml", root), "utf8")).replaceAll("\r\n", "\n");
 
 function mutateJob(job, before, after) {
   const start = workflow.indexOf(`  ${job}:\n`);
@@ -70,6 +70,14 @@ test("aggregate rejects missing, extra, and malformed needs", () => {
 
 test("inventory matches every manifest test script to one configured CI job", async () => {
   await assert.doesNotReject(() => verifyInventory({ root, workflow }));
+});
+
+test("inventory requires focused application tests in the required core job", async () => {
+  const missing = workflow.replace("        run: bun run test:application\n", "        run: bun run lint\n");
+  assert.notEqual(missing, workflow, "Application test step must exist");
+  await assert.rejects(() => verifyInventory({ root, workflow: missing }), {
+    message: "CI job core_memory is missing command: bun run test:application",
+  });
 });
 
 test("inventory rejects missing, duplicate, unknown, and unassigned test workspaces", async () => {
